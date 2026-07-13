@@ -8,7 +8,7 @@ Tools for testing and validating local LLMs.
 - Inspect **token IDs** for any turn
 - Export chats as ChatML
 
-The UI is a plain web app (FastAPI backend + a real frontend). No Gradio.
+The UI is a plain web app — FastAPI + React over Vite. No Gradio.
 
 ## Install
 
@@ -18,12 +18,41 @@ cd llm-workshop
 scripts/install.sh
 ```
 
-That creates `.venv/`, installs the inference stack into it, and builds the
-vendored llama.cpp into `.llama/`. Then:
+That creates `.venv/`, installs the inference stack into it, builds the vendored
+llama.cpp into `.llama/`, and builds the web UI. Then:
 
 ```bash
 source .venv/bin/activate
 llm-workshop doctor      # verify torch, GPUs, transformers, llama.cpp
+llm-workshop serve       # http://127.0.0.1:8000
+```
+
+## The workbench
+
+Three panes: pick a model, compose a conversation, and watch what the model
+actually gets.
+
+- **Raw context** — the rendered prompt, verbatim, with format tags marked. Real
+  special tokens are green; tags the vocabulary has never heard of are orange.
+  Turn on token boundaries and each token is boxed over the same text, so a
+  shredded tag stops being one box and visibly becomes six.
+- **Tokens** — every id, piece and offset. Hovering lines up with the context.
+- **Template** — the model's own Jinja template, editable. Apply and the context
+  re-renders under it; a broken template shows the failing line. Nothing is
+  written back to the model.
+- **Metadata** — the GGUF key/value block or `config.json`, searchable.
+
+Messages can be plain text, multimodal content parts, or raw JSON — because
+templates branch on keys (`tool_calls`, `reasoning_content`, anything), and the
+point is to see what *your* message does to *this* template. Export the
+conversation as ChatML at any time.
+
+### Working on the UI
+
+```bash
+llm-workshop serve                  # backend on :8000
+npm --prefix frontend run dev       # UI on :5173, proxies /api, hot reloads
+npm --prefix frontend test          # segmentation logic
 ```
 
 If you cloned without `--recurse-submodules`, the install script will fetch the
@@ -158,15 +187,21 @@ Interactive docs at `/docs` while the server is running.
 ## Layout
 
 ```
-scripts/install.sh        setup entry point (venv + deps + llama.cpp)
+scripts/install.sh        setup entry point (venv + deps + llama.cpp + UI)
 scripts/build-llama.sh    llama.cpp build only; re-runnable
+scripts/build-ui.sh       web UI build only
 src/llm_workshop/
   gguf_header.py          fast GGUF header parser (see below)
   hf_meta.py              HF checkpoint metadata, without loading weights
   discovery.py            scanning, shard grouping, projector pairing
   registry.py             cached scan
+  templating.py           the Jinja environment, tag detection
+  tokenizer_info.py       special tokens, for both formats
+  tokenization.py         token ids, pieces, offsets
+  chat.py                 render + tokenize a conversation
   app.py                  FastAPI backend
   cli.py                  doctor / models / serve
+frontend/                 React + Vite UI; built into frontend/dist
 vendor/llama.cpp/         submodule, pinned
 .llama/bin/               built llama.cpp binaries (gitignored)
 models/                   local checkpoints and GGUFs (gitignored)

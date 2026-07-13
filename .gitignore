@@ -226,3 +226,8 @@ vendor/llama.cpp/build/
 
 # local model checkpoints / GGUFs
 models/
+
+# web UI: dependencies and build output
+node_modules/
+frontend/dist/
+*.tsbuildinfo

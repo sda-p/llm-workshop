@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, FastAPI, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 
 from . import __version__, paths
 from .chat import render_for_model, tokenizer_info
@@ -192,6 +193,13 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
     app.include_router(api)
+
+    # Serve the built UI, when there is one. Mounted last so it cannot shadow
+    # /api. In dev this directory does not exist and Vite serves the UI instead,
+    # proxying /api back here.
+    if paths.FRONTEND_DIST.is_dir():
+        app.mount("/", StaticFiles(directory=paths.FRONTEND_DIST, html=True), name="ui")
+
     return app
 
 

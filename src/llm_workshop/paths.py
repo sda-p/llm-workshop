@@ -15,6 +15,10 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 VENDOR_DIR = REPO_ROOT / "vendor"
 LLAMA_SRC = VENDOR_DIR / "llama.cpp"
 
+#: Built web UI. Absent until `scripts/build-ui.sh` has run; in dev the UI is
+#: served by Vite instead and proxies /api here.
+FRONTEND_DIST = REPO_ROOT / "frontend" / "dist"
+
 #: Install prefix written by scripts/build-llama.sh
 LLAMA_PREFIX = Path(os.environ.get("LLM_WORKSHOP_LLAMA_PREFIX", REPO_ROOT / ".llama"))
 LLAMA_BIN = LLAMA_PREFIX / "bin"

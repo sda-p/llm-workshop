@@ -11,6 +11,7 @@ TORCH_FLAVOR="auto"       # auto | cuda | cpu — selects the torch wheel index
 EXTRAS="dev"              # always-installed extras (comma-separated)
 SKIP_LLAMA=0
 SKIP_PYTHON=0
+SKIP_UI=0
 LLAMA_ARGS=()
 
 usage() {
@@ -24,6 +25,7 @@ Usage: scripts/install.sh [options]
   --all-extras        Shorthand for --with-audio --with-video --with-quant
   --skip-llama        Don't build llama.cpp (transformers backend only)
   --skip-python       Don't touch the venv (rebuild llama.cpp only)
+  --skip-ui           Don't build the web UI
   --python BIN        Interpreter to build the venv from (default: python3)
   --jobs N            Parallel jobs for the llama.cpp build
   --clean-llama       Wipe the llama.cpp build directory first
@@ -42,6 +44,7 @@ while [[ $# -gt 0 ]]; do
     --all-extras)  add_extra audio; add_extra video; add_extra quant; shift ;;
     --skip-llama)  SKIP_LLAMA=1; shift ;;
     --skip-python) SKIP_PYTHON=1; shift ;;
+    --skip-ui)     SKIP_UI=1; shift ;;
     --python)      PYTHON_BIN="$2"; shift 2 ;;
     --jobs)        LLAMA_ARGS+=(--jobs "$2"); shift 2 ;;
     --clean-llama) LLAMA_ARGS+=(--clean); shift ;;
@@ -96,6 +99,17 @@ if [[ "$SKIP_LLAMA" == "0" ]]; then
   "$REPO_ROOT/scripts/build-llama.sh" ${LLAMA_ARGS[@]+"${LLAMA_ARGS[@]}"}
 fi
 
+# --- web ui ------------------------------------------------------------------
+
+if [[ "$SKIP_UI" == "0" ]]; then
+  if command -v npm >/dev/null; then
+    "$REPO_ROOT/scripts/build-ui.sh"
+  else
+    # Not fatal: the API and the CLI are fully usable without it.
+    log "npm not found — skipping the web UI (install Node 20+, then scripts/build-ui.sh)"
+  fi
+fi
+
 # --- done --------------------------------------------------------------------
 
 cat <<EOF
@@ -104,5 +118,6 @@ $(log "Setup complete")
 
     source .venv/bin/activate
     llm-workshop doctor        # verify torch, GPUs, transformers, llama.cpp
+    llm-workshop serve         # http://127.0.0.1:8000
 
 EOF
