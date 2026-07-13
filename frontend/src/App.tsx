@@ -35,6 +35,10 @@ export default function App() {
   const [addGenerationPrompt, setAddGenerationPrompt] = useState(true);
   const [tokenize, setTokenize] = useState(true);
   const [template, setTemplate] = useState<string | null>(null);
+  // The template's own variables (enable_thinking &c.) and the macros to stub out.
+  // A key absent from `extra` is *undefined* to the template, not false.
+  const [extra, setExtra] = useState<Record<string, unknown>>({});
+  const [neutralize, setNeutralize] = useState<string[]>([]);
 
   const [render, setRender] = useState<RenderResponse | null>(null);
   const [renderError, setRenderError] = useState<ApiError | null>(null);
@@ -49,6 +53,7 @@ export default function App() {
     generating: false,
   });
   const [loadBusy, setLoadBusy] = useState(false);
+  const [dtype, setDtype] = useState("auto");
   const [sampling, setSampling] = useState<Sampling>(DEFAULT_SAMPLING);
   const [generating, setGenerating] = useState(false);
   const [stats, setStats] = useState<string | null>(null);
@@ -83,9 +88,11 @@ export default function App() {
   useEffect(() => {
     if (!selectedId) return;
     let cancelled = false;
-    // A different model means a different vocabulary, so the old override and the
-    // old render no longer describe anything real.
+    // A different model means a different vocabulary and a different template, so
+    // the old override, the old knobs and the old render describe nothing real.
     setTemplate(null);
+    setExtra({});
+    setNeutralize([]);
     setRender(null);
     setRenderError(null);
 
@@ -125,6 +132,8 @@ export default function App() {
             messages,
             add_generation_prompt: addGenerationPrompt,
             template,
+            extra,
+            neutralize,
             tokenize,
           },
           controller.signal,
@@ -145,7 +154,7 @@ export default function App() {
     }, RENDER_DEBOUNCE_MS);
 
     return () => window.clearTimeout(timer);
-  }, [model, messages, addGenerationPrompt, template, tokenize]);
+  }, [model, messages, addGenerationPrompt, template, tokenize, extra, neutralize]);
 
   // --- runtime -------------------------------------------------------------
 
@@ -158,7 +167,7 @@ export default function App() {
     setLoadBusy(true);
     notify(`Loading ${model.name}…`);
     try {
-      const status = await api.load(model.id);
+      const status = await api.load(model.id, { dtype });
       setRuntime(status);
       notify(status.state === "ready" ? `${model.name} is ready` : `Load failed`);
     } catch (error) {
@@ -199,7 +208,16 @@ export default function App() {
     try {
       for await (const event of api.chat(
         model.id,
-        { messages: history, add_generation_prompt: true, template, sampling },
+        {
+          messages: history,
+          add_generation_prompt: true,
+          template,
+          // The same knobs the inspector rendered with — generating with different
+          // ones would make the prompt on screen a lie.
+          extra,
+          neutralize,
+          sampling,
+        },
         controller.signal,
       )) {
         if (event.type === "token") {
@@ -266,6 +284,8 @@ export default function App() {
           busy={loadBusy}
           onLoad={() => void loadModel()}
           onUnload={() => void unloadModel()}
+          dtype={dtype}
+          onDtype={setDtype}
         />
         <Conversation
           messages={messages}
@@ -285,6 +305,12 @@ export default function App() {
           }
           generating={generating}
           stats={stats}
+          variables={render?.variables ?? []}
+          macros={render?.macros ?? []}
+          extra={extra}
+          onExtra={setExtra}
+          neutralize={neutralize}
+          onNeutralize={setNeutralize}
         />
       </div>
 

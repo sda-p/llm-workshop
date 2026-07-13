@@ -311,13 +311,19 @@ class LlamaServerRuntime(Runtime):
 class TransformersRuntime(Runtime):
     """A model in-process, streamed with TextIteratorStreamer."""
 
-    def __init__(self, model: Model, *, device_map: str = "auto") -> None:
+    def __init__(self, model: Model, *, device_map: str = "auto", dtype: str = "auto") -> None:
         super().__init__(model)
         import torch
         from transformers import AutoConfig, AutoProcessor, AutoTokenizer
 
         self._torch = torch
         path = str(model.path)
+        self.dtype_request = dtype
+        resolved: object = dtype
+        if dtype != "auto":
+            resolved = getattr(torch, dtype, None)
+            if resolved is None:
+                raise GenerationError(f"unknown dtype {dtype!r}")
 
         config = AutoConfig.from_pretrained(path)
         self.is_multimodal = bool(model.modalities) or hasattr(config, "vision_config")
@@ -337,9 +343,10 @@ class TransformersRuntime(Runtime):
             self.tokenizer = AutoTokenizer.from_pretrained(path)
             loader = AutoModelForCausalLM
 
-        log.info("loading %s with %s", model.name, loader.__name__)
-        self.net = loader.from_pretrained(path, dtype="auto", device_map=device_map)
+        log.info("loading %s with %s (dtype=%s)", model.name, loader.__name__, dtype)
+        self.net = loader.from_pretrained(path, dtype=resolved, device_map=device_map)
         self.net.eval()
+        self.dtype = next(self.net.parameters()).dtype
 
         # accelerate will quietly spill layers to CPU rather than fail when the
         # weights do not fit in VRAM, and the result is a model that works but
@@ -379,7 +386,18 @@ class TransformersRuntime(Runtime):
         else:
             inputs = self.tokenizer(prompt, return_tensors="pt", add_special_tokens=False)
 
-        inputs = {k: v.to(self.net.device) for k, v in inputs.items()}
+        # Move *and cast*. The processor hands back float32 pixel_values whatever
+        # the model's dtype is, and feeding those to a half-precision vision tower
+        # is not something transformers fixes for you. Integer tensors (input_ids,
+        # attention_mask, token_type_ids) must keep their dtype.
+        inputs = {
+            key: (
+                value.to(self.net.device, dtype=self.dtype)
+                if value.is_floating_point()
+                else value.to(self.net.device)
+            )
+            for key, value in inputs.items()
+        }
         prompt_tokens = int(inputs["input_ids"].shape[-1])
 
         streamer = TextIteratorStreamer(
@@ -401,6 +419,7 @@ class TransformersRuntime(Runtime):
             top_k=sampling.top_k,
             repetition_penalty=sampling.repeat_penalty,
             stopping_criteria=[_CancelCriteria(self._cancel)],
+            logits_processor=[_FiniteLogits(self.dtype, self._torch)],
         )
         if sampling.seed is not None:
             self._torch.manual_seed(sampling.seed)
@@ -439,7 +458,12 @@ class TransformersRuntime(Runtime):
 
         worker.join(timeout=5)
         if errors:
-            raise GenerationError(f"{type(errors[0]).__name__}: {errors[0]}")
+            failure = errors[0]
+            # Our own errors already say what they mean; only a raw torch exception
+            # needs its class name spelled out.
+            if isinstance(failure, GenerationError):
+                raise failure
+            raise GenerationError(f"{type(failure).__name__}: {failure}")
 
         stop_reason = "cancelled" if self._cancel.is_set() else "eos"
         event = _done(text, produced, stop_reason, started)
@@ -471,6 +495,44 @@ class _CancelCriteria:
 
     def __call__(self, input_ids, scores, **kwargs) -> bool:  # noqa: ANN001, ARG002
         return self.cancel.is_set()
+
+
+class _FiniteLogits:
+    """Refuse to sample from NaN.
+
+    A model that overflows produces non-finite logits, and torch.multinomial
+    answers that with a *device-side assert* -- which does not raise a catchable
+    Python error so much as poison the CUDA context for the rest of the process:
+    every later call fails, including the one that would have freed the VRAM.
+
+    Catching it one step earlier turns an unrecoverable server into an error
+    message. And the message can be a useful one, because in practice this means
+    exactly one thing: the checkpoint is running in a dtype it cannot survive.
+    Gemma is the standard example -- trained in bfloat16, shipped with
+    ``"dtype": "float16"`` in its config, and float16 overflows in the vision tower
+    while text-only generation looks perfectly fine.
+    """
+
+    def __init__(self, dtype, torch) -> None:  # noqa: ANN001
+        self.dtype = dtype
+        self._torch = torch
+
+    def __call__(self, input_ids, scores):  # noqa: ANN001, ARG002
+        # NaN and +inf only. Custom processors run *after* the built-in ones, and
+        # top-k/top-p mask the tokens they reject by setting them to -inf -- so a
+        # plain isfinite() check here rejects every sampled generation there has
+        # ever been. -inf is the machinery working; NaN is the model dying.
+        torch = self._torch
+        if not (torch.isnan(scores).any() or torch.isposinf(scores).any()):
+            return scores
+
+        hint = ""
+        if self.dtype == torch.float16:
+            hint = (
+                " The model is loaded as float16; models trained in bfloat16 "
+                "(Gemma among them) overflow in it. Reload with dtype=bfloat16."
+            )
+        raise GenerationError(f"the model produced non-finite logits.{hint}")
 
 
 def _done(text: list[str], tokens: int, stop_reason: str, started: float) -> Event:
@@ -523,6 +585,7 @@ class RuntimeManager:
         n_gpu_layers: int = 999,
         ctx_size: int = 8192,
         device_map: str = "auto",
+        dtype: str = "auto",
     ) -> RuntimeStatus:
         """Load a model, replacing whatever was resident. Blocking."""
         with self._lock:
@@ -540,7 +603,7 @@ class RuntimeManager:
             runtime: Runtime = (
                 LlamaServerRuntime(model, n_gpu_layers=n_gpu_layers, ctx_size=ctx_size)
                 if model.format == "gguf"
-                else TransformersRuntime(model, device_map=device_map)
+                else TransformersRuntime(model, device_map=device_map, dtype=dtype)
             )
         except Exception as exc:  # noqa: BLE001 — surfaced to the client
             log.exception("failed to load %s", model.name)

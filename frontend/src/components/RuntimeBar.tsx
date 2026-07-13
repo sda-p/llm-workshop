@@ -6,7 +6,14 @@ interface Props {
   busy: boolean;
   onLoad: () => void;
   onUnload: () => void;
+  dtype: string;
+  onDtype: (dtype: string) => void;
 }
+
+/** A checkpoint's declared dtype is not always one it survives: Gemma ships
+ *  float16 and overflows to NaN in it. Worth being able to override before you
+ *  spend a minute loading 24 GB. */
+const DTYPES = ["auto", "bfloat16", "float16", "float32"];
 
 const LABEL: Record<RuntimeStatus["state"], string> = {
   idle: "not loaded",
@@ -16,7 +23,15 @@ const LABEL: Record<RuntimeStatus["state"], string> = {
 };
 
 /** Model residency. One model at a time — VRAM does not multiplex. */
-export function RuntimeBar({ model, runtime, busy, onLoad, onUnload }: Props) {
+export function RuntimeBar({
+  model,
+  runtime,
+  busy,
+  onLoad,
+  onUnload,
+  dtype,
+  onDtype,
+}: Props) {
   if (!model) return null;
 
   const isThisModel = runtime.model_id === model.id;
@@ -65,6 +80,23 @@ export function RuntimeBar({ model, runtime, busy, onLoad, onUnload }: Props) {
       )}
 
       <div className="spacer" />
+
+      {/* Only transformers takes a dtype; llama.cpp's is baked into the GGUF. */}
+      {model.backend === "transformers" && state !== "ready" && (
+        <select
+          value={dtype}
+          onChange={(e) => onDtype(e.target.value)}
+          disabled={busy || state === "loading"}
+          title="The checkpoint's declared dtype is not always one it survives"
+          style={{ width: "auto", padding: "2px 6px", fontSize: 12 }}
+        >
+          {DTYPES.map((option) => (
+            <option key={option} value={option}>
+              {option}
+            </option>
+          ))}
+        </select>
+      )}
 
       {state === "ready" ? (
         <button className="ghost tiny" onClick={onUnload} disabled={busy || runtime.generating}>

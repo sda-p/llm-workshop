@@ -58,6 +58,35 @@ templates branch on keys (`tool_calls`, `reasoning_content`, anything), and the
 point is to see what *your* message does to *this* template. Export the
 conversation as ChatML at any time.
 
+### Reasoning models: the knobs are in the template
+
+A reasoning model is configured by its chat template, not its weights. Gemma-4 and
+Qwen-3.5 both take an `enable_thinking` variable that decides whether the
+generation prompt leaves a scratchpad **open** for the model to think in, or
+pre-closes an empty one and forces a direct answer:
+
+```
+enable_thinking unset/false →  …<|turn>model\n<|channel>thought\n<channel|>   (shut)
+enable_thinking true        →  …<|turn>model\n                               (open)
+```
+
+Miss it and you only ever see half the model, silently — it answers correctly, so
+nothing looks wrong.
+
+Rather than hardcode a list of blessed names, the **template knobs** panel reads
+them off the template's own syntax tree: anything it loads but never assigns, and
+that isn't part of the standard calling convention, is a knob you can turn. So a
+model that invents a new one next month shows up without a code change. Booleans
+get a tri-state — *unset* is a third state, distinct from false, because these
+templates guard with `is defined`.
+
+Macros get the same treatment. Gemma-4's `strip_thinking()` scrubs scratchpads out
+of assistant history and **no variable gates it**, so the only way to ask "what
+does this model do with its own reasoning left in?" is to neutralize the macro:
+tick it and its body is replaced (on the AST, not by mangling source text) with a
+passthrough of its first argument. That's the model's intended use vs. an
+out-of-distribution stress test, one checkbox apart.
+
 ### Images, and why the two backends see different prompts
 
 Attach an image to a message and the two backends genuinely need different things,
@@ -86,6 +115,13 @@ would be a lie. Image bytes never enter the prompt — only the placeholder does
 - A transformers model loads with `device_map="auto"`, which will quietly spill
   layers to CPU rather than fail — and then run ~20x slower. When that happens the
   runtime says so instead of leaving you to wonder.
+- **A checkpoint's declared dtype is not always one it survives.** Gemma ships
+  `"dtype": "float16"` and is trained in bfloat16; in float16 it overflows to NaN —
+  in the *vision tower first*, so text-only generation looks perfectly healthy and
+  only images break. Pick `bfloat16` in the load bar. If logits do go non-finite we
+  refuse before sampling rather than after: `torch.multinomial` answers NaN with a
+  device-side assert, which doesn't raise so much as poison the CUDA context for
+  the rest of the process — including the call that would have freed the VRAM.
 - Unloading actually returns the VRAM, and a llama-server child is killed if the
   backend dies (`PR_SET_PDEATHSIG`), so a crash can't strand your GPU.
 

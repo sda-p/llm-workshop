@@ -317,3 +317,36 @@ label { color: var(--text-dim); font-size: 13px; }
   0%, 100% { opacity: 1; }
   50% { opacity: 0.35; }
 }
+
+/* ---------------------------------------------------------------- knobs */
+
+.knobs {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 6px 14px;
+  width: 100%;
+  margin-top: 6px;
+}
+.knob {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  justify-content: space-between;
+  min-width: 0;
+}
+.knob-name {
+  font-size: 12px;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.knob-count {
+  display: inline-block;
+  margin-left: 5px;
+  padding: 0 5px;
+  border-radius: 8px;
+  background: var(--accent-dim);
+  color: var(--text);
+  font-size: 10px;
+}

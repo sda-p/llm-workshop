@@ -63,16 +63,32 @@ def is_checkpoint_dir(path: Path) -> bool:
 
     The weights check matters: plenty of directories carry a config.json without
     being a model (tokenizer-only repos, dataset dirs, our own tooling).
+
+    A directory we cannot read is not a checkpoint — it is not anything. Model
+    roots are real mount points, and real mount points have a root-owned
+    ``lost+found`` sitting in them; letting that raise would take down the scan of
+    every model on the drive.
     """
-    if not (path / CONFIG_FILE).is_file():
+    try:
+        if not (path / CONFIG_FILE).is_file():
+            return False
+        return any(_iter_weight_files(path))
+    except OSError:
         return False
-    return any(_iter_weight_files(path))
 
 
 def _iter_weight_files(path: Path):
-    for entry in path.iterdir():
-        if entry.is_file() and entry.suffix in WEIGHT_SUFFIXES:
-            yield entry
+    try:
+        entries = sorted(path.iterdir())
+    except OSError:
+        return
+
+    for entry in entries:
+        try:
+            if entry.is_file() and entry.suffix in WEIGHT_SUFFIXES:
+                yield entry
+        except OSError:
+            continue
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -207,7 +223,12 @@ def read_checkpoint(path: Path) -> HFCheckpoint:
     architecture = architectures[0] if isinstance(architectures, list) and architectures else None
 
     weight_files = sorted(_iter_weight_files(path))
-    size_bytes = sum(f.stat().st_size for f in weight_files)
+    size_bytes = 0
+    for weight_file in weight_files:
+        try:
+            size_bytes += weight_file.stat().st_size
+        except OSError:
+            continue
 
     modalities = _detect_modalities(path, config)
     template, template_source = _read_chat_template(path)

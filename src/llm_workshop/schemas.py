@@ -128,8 +128,16 @@ class RenderRequest(BaseModel):
     #: Render with this template instead of the model's own. The point of the
     #: override: edit a template, see what changes, without touching the model.
     template: str | None = None
-    #: Extra variables dropped into the template's scope.
+    #: The template's own variables — `enable_thinking` and friends. Discovered
+    #: from the template rather than hardcoded; see `variables` on the response.
+    #: A key that is absent is *undefined* to the template, which is not the same
+    #: as false when the template guards with `is defined`.
     extra: dict[str, Any] | None = None
+    #: Macros to stub out to a passthrough of their first argument. Gemma-4's
+    #: `strip_thinking()` runs unconditionally over assistant history and no
+    #: variable gates it, so neutralising it is the only way to ask what the model
+    #: does with its own scratchpads left in.
+    neutralize: list[str] = Field(default_factory=list)
     #: Also run the rendered text through the model's own tokenizer, and annotate
     #: each tag with the number of tokens it costs.
     tokenize: bool = False
@@ -172,6 +180,22 @@ class TokenizeRequest(BaseModel):
     text: str
 
 
+class TemplateVariableInfo(BaseModel):
+    name: str
+    #: "boolean" when the template only ever tests it — the UI offers a toggle.
+    kind: Literal["boolean", "value"]
+    #: The template checks `is defined`, so leaving it unset is a third, distinct
+    #: state that the UI must be able to express.
+    checks_defined: bool = False
+
+
+class TemplateMacroInfo(BaseModel):
+    name: str
+    args: list[str] = Field(default_factory=list)
+    #: Can be stubbed out to return its first argument unchanged.
+    neutralizable: bool = False
+
+
 class RenderResponse(BaseModel):
     #: The prompt verbatim -- format tags un-filtered. This is the string the
     #: backend is handed, not a cleaned-up rendering of it.
@@ -188,6 +212,13 @@ class RenderResponse(BaseModel):
     #: count below *understates* the real prompt: each image expands into many
     #: embeddings at the placeholder, and only the backend knows how many.
     media: int = 0
+    #: The knobs this template exposes, read off its syntax tree. This is how a
+    #: reasoning model's `enable_thinking` surfaces without us hardcoding a list of
+    #: names that would go stale with the next model.
+    variables: list[TemplateVariableInfo] = Field(default_factory=list)
+    macros: list[TemplateMacroInfo] = Field(default_factory=list)
+    #: Macros that were stubbed out for this render.
+    neutralized: list[str] = Field(default_factory=list)
     #: Present when `tokenize` was requested.
     tokenization: Tokenization | None = None
 
@@ -220,6 +251,11 @@ class LoadRequest(BaseModel):
     #: transformers: "auto" spreads across GPUs and will spill to CPU rather than
     #: fail, which is 20x slower. "cuda:0" pins to one card instead.
     device_map: str = "auto"
+    #: transformers: "auto" takes the checkpoint at its word. That word is not
+    #: always right — Gemma ships `"dtype": "float16"` but is trained in bfloat16
+    #: and overflows to NaN in float16 (in the vision tower first, so text-only
+    #: generation looks fine). "bfloat16" is the fix when that happens.
+    dtype: Literal["auto", "bfloat16", "float16", "float32"] = "auto"
 
 
 class RuntimeStatusResponse(BaseModel):

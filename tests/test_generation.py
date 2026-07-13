@@ -195,3 +195,60 @@ def test_load_options_reach_the_runtime(manager, models):
     manager.load(a, n_gpu_layers=12, ctx_size=2048)
 
     assert manager._slot.runtime.kwargs == {"n_gpu_layers": 12, "ctx_size": 2048}
+
+
+class TestFiniteLogits:
+    """The guard that stops NaN logits reaching torch.multinomial.
+
+    A device-side assert there does not raise a catchable error so much as poison
+    the CUDA context for the rest of the process — including the call that would
+    have freed the VRAM.
+    """
+
+    def _guard(self, dtype):
+        import torch
+
+        from llm_workshop.generation import _FiniteLogits
+
+        return _FiniteLogits(dtype, torch), torch
+
+    def test_negative_infinity_is_allowed(self):
+        """top-k and top-p mask rejected tokens with -inf, and custom processors run
+        *after* them. A plain isfinite() check here rejects every sampled
+        generation there has ever been."""
+        guard, torch = self._guard(None)
+        scores = torch.tensor([[1.0, float("-inf"), 2.0, float("-inf")]])
+
+        assert guard(None, scores) is scores
+
+    def test_nan_is_refused(self):
+        guard, torch = self._guard(None)
+        scores = torch.tensor([[1.0, float("nan"), 2.0]])
+
+        with pytest.raises(GenerationError, match="non-finite logits"):
+            guard(None, scores)
+
+    def test_positive_infinity_is_refused(self):
+        """+inf softmaxes to NaN, so it is just as fatal as NaN itself."""
+        guard, torch = self._guard(None)
+        scores = torch.tensor([[1.0, float("inf")]])
+
+        with pytest.raises(GenerationError, match="non-finite logits"):
+            guard(None, scores)
+
+    def test_float16_gets_the_actionable_hint(self):
+        """The overflow means one thing in practice: the checkpoint is in a dtype it
+        cannot survive. Gemma ships float16 and is trained in bfloat16."""
+        import torch
+
+        guard, _ = self._guard(torch.float16)
+        scores = torch.tensor([[float("nan")]])
+
+        with pytest.raises(GenerationError, match="bfloat16"):
+            guard(None, scores)
+
+    def test_ordinary_logits_pass_straight_through(self):
+        guard, torch = self._guard(None)
+        scores = torch.tensor([[0.1, 0.2, 0.3]])
+
+        assert guard(None, scores) is scores

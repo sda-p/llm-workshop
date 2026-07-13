@@ -30,6 +30,8 @@ from .schemas import (
     RenderResponse,
     RuntimeStatusResponse,
     TagSpan,
+    TemplateMacroInfo,
+    TemplateVariableInfo,
     Token,
     Tokenization,
     TokenizeRequest,
@@ -140,7 +142,7 @@ def render_chat(model_id: str, request: RenderRequest) -> RenderResponse:
         # image part you have not attached a file to yet should show you where the
         # image will go rather than blanking the inspector.
         messages, _media = prepare_media(model, messages, require_data=False)
-        rendered, tokens = render_for_model(
+        result = render_for_model(
             model,
             messages,
             add_generation_prompt=request.add_generation_prompt,
@@ -148,8 +150,10 @@ def render_chat(model_id: str, request: RenderRequest) -> RenderResponse:
             documents=request.documents,
             template_override=request.template,
             extra=request.extra,
+            neutralize=request.neutralize,
             with_tokens=request.tokenize,
         )
+        rendered, tokens = result.rendered, result.tokens
     except TemplateError as exc:
         raise HTTPException(
             status_code=422,
@@ -170,6 +174,15 @@ def render_chat(model_id: str, request: RenderRequest) -> RenderResponse:
         ],
         unknown_tags=rendered.unknown_tags,
         media=attachments,
+        variables=[
+            TemplateVariableInfo(name=v.name, kind=v.kind, checks_defined=v.checks_defined)
+            for v in result.interface.variables
+        ],
+        macros=[
+            TemplateMacroInfo(name=m.name, args=m.args, neutralizable=m.neutralizable)
+            for m in result.interface.macros
+        ],
+        neutralized=result.neutralized,
         tokenization=_tokenization(tokens) if tokens else None,
     )
 
@@ -233,6 +246,7 @@ def load_model(model_id: str, request: LoadRequest | None = None) -> RuntimeStat
             n_gpu_layers=options.n_gpu_layers,
             ctx_size=options.ctx_size,
             device_map=options.device_map,
+            dtype=options.dtype,
         )
     except GenerationError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -265,7 +279,7 @@ def chat(model_id: str, request: ChatRequest) -> StreamingResponse:
 
     try:
         messages, media = prepare_media(model, messages)
-        rendered, _ = render_for_model(
+        rendered = render_for_model(
             model,
             messages,
             add_generation_prompt=request.add_generation_prompt,
@@ -273,7 +287,8 @@ def chat(model_id: str, request: ChatRequest) -> StreamingResponse:
             documents=request.documents,
             template_override=request.template,
             extra=request.extra,
-        )
+            neutralize=request.neutralize,
+        ).rendered
     except TemplateError as exc:
         raise HTTPException(
             status_code=422, detail={"detail": exc.message, "line": exc.line}

@@ -1,5 +1,6 @@
-import type { Message, Sampling } from "../lib/api";
+import type { Message, Sampling, TemplateMacroInfo, TemplateVariableInfo } from "../lib/api";
 import { copyToClipboard, download, slugify, toChatML } from "../lib/export";
+import { KnobsPanel } from "./KnobsPanel";
 import { MessageEditor } from "./MessageEditor";
 import { SamplingPanel } from "./SamplingPanel";
 
@@ -20,6 +21,12 @@ interface Props {
   generating: boolean;
   /** Speed of the last (or running) generation, shown once tokens arrive. */
   stats: string | null;
+  variables: TemplateVariableInfo[];
+  macros: TemplateMacroInfo[];
+  extra: Record<string, unknown>;
+  onExtra: (extra: Record<string, unknown>) => void;
+  neutralize: string[];
+  onNeutralize: (names: string[]) => void;
 }
 
 export function Conversation({
@@ -38,6 +45,12 @@ export function Conversation({
   canSend,
   generating,
   stats,
+  variables,
+  macros,
+  extra,
+  onExtra,
+  neutralize,
+  onNeutralize,
 }: Props) {
   function update(index: number, message: Message) {
     onChange(messages.map((m, i) => (i === index ? message : m)));
@@ -140,6 +153,15 @@ export function Conversation({
         </label>
 
         <SamplingPanel sampling={sampling} onChange={onSampling} />
+
+        <KnobsPanel
+          variables={variables}
+          macros={macros}
+          extra={extra}
+          onExtra={onExtra}
+          neutralize={neutralize}
+          onNeutralize={onNeutralize}
+        />
 
         <div className="spacer" />
 

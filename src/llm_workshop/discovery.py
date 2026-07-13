@@ -32,8 +32,18 @@ SHARD_RE = re.compile(r"^(?P<stem>.+)-(?P<index>\d{5})-of-(?P<total>\d{5})\.gguf
 #: <root>/<org>/<repo>/ layouts, shallow enough not to crawl a whole home dir.
 MAX_DEPTH = 4
 
-#: Directories that never contain models worth listing.
-SKIP_DIRS = {".git", ".cache", "__pycache__", "node_modules", ".ipynb_checkpoints", ".eval_results"}
+#: Directories that never contain models worth listing. ``lost+found`` sits at the
+#: root of every real mount point and is root-owned, so it is both useless and
+#: unreadable.
+SKIP_DIRS = {
+    ".git",
+    ".cache",
+    "__pycache__",
+    "node_modules",
+    ".ipynb_checkpoints",
+    ".eval_results",
+    "lost+found",
+}
 
 Format = Literal["gguf", "hf"]
 Backend = Literal["llama.cpp", "transformers"]
@@ -277,7 +287,11 @@ def scan(roots: list[Path] | None = None) -> list[Model]:
                     models.append(_hf_model(read_checkpoint(directory)))
                 continue
 
-            gguf_files = sorted(p for p in directory.glob("*.gguf") if p.is_file())
+            try:
+                gguf_files = sorted(p for p in directory.glob("*.gguf") if p.is_file())
+            except OSError as exc:
+                log.warning("cannot read %s: %s", directory, exc)
+                continue
             if not gguf_files:
                 continue
 

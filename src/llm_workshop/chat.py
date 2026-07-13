@@ -6,9 +6,11 @@ import base64
 import binascii
 import re
 import threading
+from dataclasses import dataclass, field
 from typing import Any
 
 from .discovery import Model
+from .template_analysis import TemplateInterface, analyze, compile_with_neutralized
 from .templating import Rendered, TemplateError, find_tags, render
 from .tokenization import Tokenization, count_tokens_in_span, tokenize
 from .tokenizer_info import TokenizerInfo, for_model
@@ -138,6 +140,25 @@ def tokenizer_info(model: Model) -> TokenizerInfo:
     return info
 
 
+@dataclass(slots=True)
+class RenderResult:
+    rendered: Rendered
+    tokens: Tokenization | None
+    #: The knobs this template exposes -- see template_analysis.
+    interface: TemplateInterface
+    #: Macros that were stubbed out for this render.
+    neutralized: list[str] = field(default_factory=list)
+
+
+def effective_template(model: Model, template_override: str | None) -> str:
+    source = template_override if template_override is not None else model.chat_template
+    if source is None:
+        raise TemplateError(
+            f"{model.name} ships no chat template; supply one to render this conversation"
+        )
+    return source
+
+
 def render_for_model(
     model: Model,
     messages: list[dict[str, Any]],
@@ -147,26 +168,32 @@ def render_for_model(
     documents: list[dict[str, Any]] | None = None,
     template_override: str | None = None,
     extra: dict[str, Any] | None = None,
+    neutralize: list[str] | None = None,
     with_tokens: bool = False,
-) -> tuple[Rendered, Tokenization | None]:
+) -> RenderResult:
     """Render a conversation with the model's template, or one supplied by hand.
 
     The result is the raw prompt string, tags and all -- not a cleaned-up view of
     it. That string is what we hand to the backend verbatim, so what the inspector
     shows and what the model sees cannot diverge.
 
+    ``extra`` carries the template's own variables (``enable_thinking`` and the
+    like); ``neutralize`` stubs out macros such as Gemma-4's ``strip_thinking``.
+    Both are how a reasoning model gets asked for the half of its behaviour that is
+    otherwise switched off by default.
+
     With ``with_tokens``, the text is also run through the model's own tokenizer
     and every tag is annotated with the number of tokens it really costs.
     """
-    source = template_override if template_override is not None else model.chat_template
-    if source is None:
-        raise TemplateError(
-            f"{model.name} ships no chat template; supply one to render this conversation"
-        )
+    source = effective_template(model, template_override)
+    interface = analyze(source)
+    neutralize = neutralize or []
+
+    template = compile_with_neutralized(source, neutralize) if neutralize else source
 
     info = tokenizer_info(model)
     text = render(
-        source,
+        template,
         messages,
         add_generation_prompt=add_generation_prompt,
         tools=tools,
@@ -191,10 +218,10 @@ def render_for_model(
     )
 
     if not with_tokens:
-        return rendered, None
+        return RenderResult(rendered, None, interface, neutralize)
 
     tokens = tokenize(model, text, info)
     if tokens.aligned:
         for tag in rendered.tags:
             tag.token_count = count_tokens_in_span(tokens.tokens, tag.start, tag.end)
-    return rendered, tokens
+    return RenderResult(rendered, tokens, interface, neutralize)

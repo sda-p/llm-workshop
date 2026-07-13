@@ -208,3 +208,30 @@ def test_junk_directories_are_skipped(models_dir):
     write_gguf(models_dir / "real.gguf", name="Real")
 
     assert [m.name for m in scan([models_dir])] == ["Real"]
+
+
+def test_an_unreadable_directory_does_not_kill_the_scan(models_dir):
+    """Every real mount point has a root-owned lost+found in it. One unreadable
+    directory must not take down the scan of every model on the drive."""
+    models_dir.mkdir(parents=True)
+    write_gguf(models_dir / "good.gguf", name="Good")
+
+    forbidden = models_dir / "forbidden"
+    forbidden.mkdir()
+    (forbidden / "config.json").write_text("{}")
+    forbidden.chmod(0o000)
+
+    try:
+        assert [m.name for m in scan([models_dir])] == ["Good"]
+    finally:
+        forbidden.chmod(0o755)  # so pytest can clean up
+
+
+def test_lost_and_found_is_skipped(models_dir):
+    models_dir.mkdir(parents=True)
+    write_gguf(models_dir / "good.gguf", name="Good")
+    lost = models_dir / "lost+found"
+    lost.mkdir()
+    write_gguf(lost / "stray.gguf", name="Stray")
+
+    assert [m.name for m in scan([models_dir])] == ["Good"]
