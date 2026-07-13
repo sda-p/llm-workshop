@@ -108,11 +108,23 @@ def _check_llama(failures: list[str]) -> None:
 
 
 def _check_models() -> None:
-    if paths.MODELS_DIR.is_dir():
-        entries = sum(1 for _ in paths.MODELS_DIR.iterdir())
-        print(f"  {OK} models dir {paths.MODELS_DIR} ({entries} entries)")
+    from .discovery import scan
+
+    roots = paths.model_roots()
+    for root in roots:
+        if root.is_dir():
+            print(f"  {OK} root {root}")
+        else:
+            print(f"  {MEH} root {root} does not exist yet")
+
+    models = scan(roots)
+    if models:
+        broken = [m for m in models if m.error]
+        print(f"  {OK} {len(models)} model(s) discovered")
+        for m in broken:
+            print(f"  {MEH} {m.path.name}: {m.error}")
     else:
-        print(f"  {MEH} models dir {paths.MODELS_DIR} does not exist yet")
+        print(f"  {MEH} no models found — set LLM_WORKSHOP_MODELS_DIR to your model library")
 
 
 def cmd_doctor(_args: argparse.Namespace) -> int:
@@ -142,12 +154,59 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_models(_args: argparse.Namespace) -> int:
+    """List discovered models -- the CLI view of what the model picker will show."""
+    from .registry import registry
+
+    models = registry.all()
+    roots = ", ".join(str(r) for r in registry.roots)
+    if not models:
+        print(f"No models found under: {roots}")
+        print("Set LLM_WORKSHOP_MODELS_DIR to point at your model library.")
+        return 0
+
+    print(f"{len(models)} model(s) under {roots}\n")
+    for m in models:
+        size = f"{m.size_bytes / 1e9:.1f} GB"
+        params = f"{m.parameters / 1e9:.1f}B" if m.parameters else "?"
+        tags = [m.backend, m.quantization or "?", f"{params} params", size]
+        if m.multimodal:
+            tags.append("multimodal:" + "+".join(m.modalities))
+        if m.error:
+            tags.append(f"ERROR: {m.error}")
+        print(f"  {m.id}  {m.name}")
+        print(f"{'':14}{'  '.join(t for t in tags if t)}")
+    return 0
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    import uvicorn
+
+    uvicorn.run(
+        "llm_workshop.app:app",
+        host=args.host,
+        port=args.port,
+        reload=args.reload,
+        log_level="info",
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="llm-workshop", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
 
     doctor = sub.add_parser("doctor", help="verify the local install")
     doctor.set_defaults(func=cmd_doctor)
+
+    models = sub.add_parser("models", help="list discovered models")
+    models.set_defaults(func=cmd_models)
+
+    serve = sub.add_parser("serve", help="run the web backend")
+    serve.add_argument("--host", default="127.0.0.1")
+    serve.add_argument("--port", type=int, default=8000)
+    serve.add_argument("--reload", action="store_true", help="reload on code changes")
+    serve.set_defaults(func=cmd_serve)
 
     args = parser.parse_args(argv)
     return args.func(args)

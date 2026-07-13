@@ -22,6 +22,12 @@ dependencies = [
   "protobuf>=4.25",
   "numpy>=1.26",
 
+  # --- gguf ---
+  # We parse GGUF headers ourselves (see gguf_header.py -- the official reader
+  # materialises the whole token vocabulary and is ~150x slower), but we take the
+  # quantisation enums from here, since those gain new members over time.
+  "gguf>=0.10",
+
   # --- chat templates ---
   # transformers pulls jinja2 in transitively, but we render templates ourselves
   # (with our own sandbox + tag-preserving passes), so depend on it directly.

@@ -50,19 +50,79 @@ for architectures you don't own.
 PyTorch is unaffected by any of this: its PyPI wheels ship their own CUDA
 runtime, so only the driver version matters.
 
+## Models
+
+Drop models in `models/`, or point the scanner at libraries you already have.
+`LLM_WORKSHOP_MODELS_DIR` takes a PATH-style list:
+
+```bash
+export LLM_WORKSHOP_MODELS_DIR=~/models:/mnt/big/gguf
+llm-workshop models      # what the picker will show
+llm-workshop serve       # http://127.0.0.1:8000
+```
+
+The scanner recognises GGUF files and Hugging Face checkpoint directories, and
+handles the things a plain glob gets wrong:
+
+- **Sharded GGUFs** (`model-00001-of-00003.gguf`) collapse into one model; only
+  the first shard carries metadata.
+- **Projectors** (`mmproj-*.gguf`) are the vision/audio encoder half of a VLM,
+  not something you can chat with. They're identified by architecture, not
+  filename, and attached to the model they belong to.
+- **Checkpoint directories** need weights, not just a `config.json` — otherwise
+  every tokenizer-only repo shows up as a model.
+- **Chat templates** are read from `chat_template.jinja` first, falling back to
+  `tokenizer_config.json`. As of transformers v5 the standalone file is often the
+  only copy.
+
+Parameter counts, quantisation and context length are read straight off disk —
+from GGUF headers and safetensors headers — so nothing is loaded into memory to
+list a model.
+
+## API
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /api/health` | version, llama.cpp build status, model roots |
+| `GET /api/models` | discovered models (summary) |
+| `POST /api/models/refresh` | re-scan after dropping in a new model |
+| `GET /api/models/{id}` | full detail: chat template, projector, raw metadata |
+| `GET /api/models/{id}/chat-template` | the template verbatim, as `text/plain` |
+
+Models are addressed by an opaque id that is looked up in the last scan, so a
+path that was never discovered can't be addressed — path traversal is off the
+table by construction.
+
+Interactive docs at `/docs` while the server is running.
+
 ## Layout
 
 ```
 scripts/install.sh        setup entry point (venv + deps + llama.cpp)
 scripts/build-llama.sh    llama.cpp build only; re-runnable
-src/llm_workshop/         python package (CLI today, backend next)
+src/llm_workshop/
+  gguf_header.py          fast GGUF header parser (see below)
+  hf_meta.py              HF checkpoint metadata, without loading weights
+  discovery.py            scanning, shard grouping, projector pairing
+  registry.py             cached scan
+  app.py                  FastAPI backend
+  cli.py                  doctor / models / serve
 vendor/llama.cpp/         submodule, pinned
 .llama/bin/               built llama.cpp binaries (gitignored)
 models/                   local checkpoints and GGUFs (gitignored)
 ```
 
-Set `LLM_WORKSHOP_MODELS_DIR` to point the model browser at an existing library
-instead of `models/`.
+### Why a hand-rolled GGUF parser
+
+`gguf.GGUFReader` materialises every metadata array as numpy objects, and one of
+those arrays is the tokenizer vocabulary. On a 15B model that's 131k strings, and
+reading one header costs **~5.5 seconds** — warm, from page cache. Scanning a
+model directory with it is hopeless.
+
+`gguf_header.py` mmaps the file and *skips* the array payloads it doesn't need
+instead of building objects from them. Same file, same metadata, **37 ms** — about
+150x faster. We still take the quantisation enums from the `gguf` package, since
+those gain new members over time.
 
 ## Why llama-server, not python bindings
 
