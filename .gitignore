@@ -216,3 +216,13 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# --- llm-workshop ---
+.venv/
+
+# llama.cpp install prefix + build tree (scripts/build-llama.sh)
+.llama/
+vendor/llama.cpp/build/
+
+# local model checkpoints / GGUFs
+models/
