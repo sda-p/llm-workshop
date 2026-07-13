@@ -11,8 +11,19 @@ from fastapi import APIRouter, FastAPI, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 
 from . import __version__, paths
+from .chat import render_for_model, tokenizer_info
 from .registry import registry
-from .schemas import Health, ModelDetail, ModelList, ModelSummary
+from .schemas import (
+    Health,
+    ModelDetail,
+    ModelList,
+    ModelSummary,
+    RenderRequest,
+    RenderResponse,
+    TagSpan,
+    TokenizerResponse,
+)
+from .templating import TemplateError
 
 #: The dev frontend runs on its own port, so it needs to be allowed through CORS.
 #: Everything is bound to localhost; this is a local tool, not a service.
@@ -79,6 +90,55 @@ def get_chat_template(model_id: str) -> Response:
     if model.chat_template is None:
         raise HTTPException(status_code=404, detail=f"{model.name} has no chat template")
     return Response(content=model.chat_template, media_type="text/plain; charset=utf-8")
+
+
+@api.get("/models/{model_id}/tokenizer", response_model=TokenizerResponse)
+def get_tokenizer(model_id: str) -> TokenizerResponse:
+    """Special tokens as the template sees them, plus the full control-token set."""
+    info = tokenizer_info(_lookup(model_id))
+    return TokenizerResponse(
+        source=info.source,
+        special=info.special,
+        control_tokens=info.control_tokens,
+    )
+
+
+@api.post("/models/{model_id}/render", response_model=RenderResponse)
+def render_chat(model_id: str, request: RenderRequest) -> RenderResponse:
+    """Render a conversation to the raw prompt string, tags un-filtered.
+
+    A failing template is a 422 rather than a 500: with a hand-edited template, a
+    template that does not compile is the expected case, not a server fault, and
+    the editor needs the line number back.
+    """
+    model = _lookup(model_id)
+    # exclude_unset keeps the message dicts exactly as they were sent -- an
+    # absent key stays absent, and templates branch on that.
+    messages = [m.model_dump(exclude_unset=True) for m in request.messages]
+
+    try:
+        rendered = render_for_model(
+            model,
+            messages,
+            add_generation_prompt=request.add_generation_prompt,
+            tools=request.tools,
+            documents=request.documents,
+            template_override=request.template,
+            extra=request.extra,
+        )
+    except TemplateError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"detail": exc.message, "line": exc.line},
+        ) from exc
+
+    return RenderResponse(
+        text=rendered.text,
+        length=rendered.length,
+        template_source=rendered.template_source,
+        tags=[TagSpan(start=s.start, end=s.end, text=s.text, kind=s.kind) for s in rendered.tags],
+        unknown_tags=rendered.unknown_tags,
+    )
 
 
 def create_app() -> FastAPI:

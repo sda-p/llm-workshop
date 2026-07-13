@@ -79,6 +79,36 @@ Parameter counts, quantisation and context length are read straight off disk —
 from GGUF headers and safetensors headers — so nothing is loaded into memory to
 list a model.
 
+## Chat templates
+
+`POST /api/models/{id}/render` turns a conversation into **the exact string the
+model is fed** — format tags un-filtered, nothing cleaned up for display. Pass
+`template` to render with a hand-edited template instead of the model's own; a
+template that fails to compile comes back as a 422 with the line number, because
+when you're editing a template by hand that's a normal event, not a server fault.
+
+We render Jinja ourselves rather than calling `apply_chat_template`, for two
+reasons: a GGUF model has no transformers tokenizer to call it on, and both
+backends must go through the same renderer or the inspector would show you one
+thing while the model is fed another. The environment is a deliberate replica of
+transformers' own (sandboxed, `trim_blocks`, `lstrip_blocks`, the overridden
+`tojson`, `raise_exception`, `strftime_now`, loopcontrols). `tests/test_template_parity.py`
+compiles the same templates both ways and demands identical output, so the two
+can't drift apart quietly.
+
+### Tags the model doesn't actually know
+
+The response marks every format tag in the rendered context as either `special`
+(a real token in this model's vocabulary) or `unknown` (it *looks* like a control
+tag, but the vocabulary has no such token — so it will be silently split into
+several ordinary tokens).
+
+This is not hypothetical. Apriel-1.6-15b's own chat template emits
+`<|begin_system|>`, `<|begin_user|>` and `<|begin_assistant|>` on every single
+turn, and **none of the three exist in its vocabulary** — while `<|end|>` and
+`[BEGIN FINAL RESPONSE]`, in the same prompt, are real tokens. Finding that sort
+of thing is what this tool is for, so it gets flagged rather than hidden.
+
 ## API
 
 | Endpoint | Purpose |
@@ -88,6 +118,8 @@ list a model.
 | `POST /api/models/refresh` | re-scan after dropping in a new model |
 | `GET /api/models/{id}` | full detail: chat template, projector, raw metadata |
 | `GET /api/models/{id}/chat-template` | the template verbatim, as `text/plain` |
+| `GET /api/models/{id}/tokenizer` | special tokens, and the full control-token set |
+| `POST /api/models/{id}/render` | conversation → raw prompt, with tag spans |
 
 Models are addressed by an opaque id that is looked up in the last scan, so a
 path that was never discovered can't be addressed — path traversal is off the

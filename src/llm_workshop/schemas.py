@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from .discovery import Model
 
@@ -101,3 +101,68 @@ class Health(BaseModel):
     llama_built: bool
     llama_bin: str | None = None
     model_roots: list[str]
+
+
+class ChatMessage(BaseModel):
+    """One turn.
+
+    ``extra="allow"`` on purpose: templates reach for whatever keys they like
+    (``tool_calls``, ``reasoning_content``, ``thinking``, ...), and this is a tool
+    for seeing exactly what a template does with the message you actually sent.
+    Anything you put here reaches the template untouched.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    role: str
+    #: A plain string, or the multimodal content-part list
+    #: (``[{"type": "image"}, {"type": "text", "text": "..."}]``).
+    content: str | list[dict[str, Any]] | None = None
+
+
+class RenderRequest(BaseModel):
+    messages: list[ChatMessage]
+    add_generation_prompt: bool = True
+    tools: list[dict[str, Any]] | None = None
+    documents: list[dict[str, Any]] | None = None
+    #: Render with this template instead of the model's own. The point of the
+    #: override: edit a template, see what changes, without touching the model.
+    template: str | None = None
+    #: Extra variables dropped into the template's scope.
+    extra: dict[str, Any] | None = None
+
+
+class TagSpan(BaseModel):
+    start: int
+    end: int
+    text: str
+    #: "special" -- a real token in this model's vocabulary.
+    #: "unknown"  -- looks like a control tag but is not in the vocabulary, so the
+    #: model will see it as several ordinary tokens.
+    kind: Literal["special", "unknown"]
+
+
+class RenderResponse(BaseModel):
+    #: The prompt verbatim -- format tags un-filtered. This is the string the
+    #: backend is handed, not a cleaned-up rendering of it.
+    text: str
+    length: int
+    template_source: str
+    #: Where each format tag sits in `text`, so the inspector can mark tags
+    #: instead of leaving them as prose.
+    tags: list[TagSpan] = Field(default_factory=list)
+    #: Tags the template emits that the model's vocabulary does not contain.
+    #: Non-empty means the template and the vocabulary disagree.
+    unknown_tags: list[str] = Field(default_factory=list)
+
+
+class TemplateErrorResponse(BaseModel):
+    detail: str
+    line: int | None = None
+
+
+class TokenizerResponse(BaseModel):
+    source: str | None = None
+    #: bos_token, eos_token, ... as the template sees them.
+    special: dict[str, str] = Field(default_factory=dict)
+    control_tokens: list[str] = Field(default_factory=list)

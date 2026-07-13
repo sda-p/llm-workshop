@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import mmap
 import struct
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import Path
@@ -99,6 +100,9 @@ class GGUFHeader:
     parameter_count: int = 0
     #: ggml type name -> number of tensors using it, e.g. {"Q4_K": 289, "F32": 97}
     tensor_types: dict[str, int] = field(default_factory=dict)
+    #: Elements pulled out of otherwise-skipped arrays: key -> {index: value}.
+    #: See the ``capture`` argument of :func:`read_gguf_header`.
+    captured: dict[str, dict[int, Any]] = field(default_factory=dict)
 
     def get(self, key: str, default: Any = None) -> Any:
         value = self.metadata.get(key, default)
@@ -176,21 +180,53 @@ def _skip_value(cur: _Cursor, vtype: GGUFValueType) -> None:
         raise GGUFError(f"unknown GGUF value type {int(vtype)}")
 
 
-def _read_array(cur: _Cursor) -> list[Any] | ArraySummary:
+def _read_array(
+    cur: _Cursor,
+    *,
+    full: bool = False,
+    wanted: Collection[int] | None = None,
+    sink: dict[int, Any] | None = None,
+) -> list[Any] | ArraySummary:
+    """Read one array value.
+
+    Args:
+        full: materialise every element, however many there are.
+        wanted: element indices to capture into ``sink`` while walking past the
+            rest. This is how a special token id is resolved to its string
+            without paying for the other 131k entries of the vocabulary.
+    """
     etype = GGUFValueType(cur.u32())
     count = cur.u64()
 
-    if count <= FULL_ARRAY_LIMIT:
-        return [_read_value(cur, etype) for _ in range(count)]
+    if full or count <= FULL_ARRAY_LIMIT:
+        values = _read_all(cur, etype, count)
+        if sink is not None and wanted:
+            for index in wanted:
+                if 0 <= index < count:
+                    sink[index] = values[index]
+        return values
 
     # Too big to hand back (this is where tokenizer vocabularies live). Take a
     # short preview, then walk the remainder without materialising anything.
     preview = [_read_value(cur, etype) for _ in range(min(ARRAY_PREVIEW, count))]
+    if sink is not None and wanted:
+        for index in wanted:
+            if 0 <= index < len(preview):
+                sink[index] = preview[index]
     remaining = count - len(preview)
+    base = len(preview)
 
     if etype in _SCALAR:
-        # Fixed width: one jump, no per-element work.
-        cur.skip(_SCALAR[etype][1] * remaining)
+        # Fixed width, so a wanted element is a direct offset -- no walking.
+        width = _SCALAR[etype][1]
+        start = cur.off
+        cur.skip(width * remaining)
+        if sink is not None and wanted:
+            for index in wanted:
+                if base <= index < count:
+                    sink[index] = struct.unpack_from(
+                        _SCALAR[etype][0], cur.buf, start + (index - base) * width
+                    )[0]
     elif etype == GGUFValueType.STRING:
         # Variable width, and the hot path: a token vocabulary is ~131k strings.
         # Walk it inline -- going through _skip_value here costs ~1.4us per
@@ -199,8 +235,13 @@ def _read_array(cur: _Cursor) -> list[Any] | ArraySummary:
         # bounds-safe without an explicit check per element.
         buf, off = cur.buf, cur.off
         unpack_from = struct.unpack_from
-        for _ in range(remaining):
-            off += 8 + unpack_from("<Q", buf, off)[0]
+        capture = set(wanted) if (wanted and sink is not None) else ()
+        for i in range(base, count):
+            length = unpack_from("<Q", buf, off)[0]
+            off += 8
+            if i in capture:
+                sink[i] = bytes(buf[off : off + length]).decode("utf-8", errors="replace")
+            off += length
         if off > cur.size:
             raise GGUFError(f"header truncated: array of {count} strings overruns the file")
         cur.off = off
@@ -210,6 +251,18 @@ def _read_array(cur: _Cursor) -> list[Any] | ArraySummary:
             _skip_value(cur, etype)
 
     return ArraySummary(element_type=etype.name, length=count, preview=preview)
+
+
+def _read_all(cur: _Cursor, etype: GGUFValueType, count: int) -> list[Any]:
+    """Materialise every element of an array."""
+    if etype in _SCALAR and count > 1:
+        # Bulk-unpack numerics in one call. A 131k-entry token_type array costs
+        # microseconds this way and tens of milliseconds element by element.
+        fmt, width = _SCALAR[etype]
+        start = cur.off
+        cur.skip(width * count)
+        return list(struct.unpack_from(f"<{count}{fmt[1]}", cur.buf, start))
+    return [_read_value(cur, etype) for _ in range(count)]
 
 
 def _read_tensor_info(cur: _Cursor, count: int) -> tuple[int, dict[str, int]]:
@@ -236,7 +289,13 @@ def _read_tensor_info(cur: _Cursor, count: int) -> tuple[int, dict[str, int]]:
     return params, types
 
 
-def read_gguf_header(path: str | Path, *, with_tensors: bool = True) -> GGUFHeader:
+def read_gguf_header(
+    path: str | Path,
+    *,
+    with_tensors: bool = True,
+    full_arrays: Collection[str] = (),
+    capture: Mapping[str, Collection[int]] | None = None,
+) -> GGUFHeader:
     """Parse the metadata header of a GGUF file.
 
     Only the header is touched -- the tensor data blob is never read, so this is
@@ -246,6 +305,12 @@ def read_gguf_header(path: str | Path, *, with_tensors: bool = True) -> GGUFHead
         with_tensors: also walk the tensor directory to compute the parameter
             count and quantisation histogram. Skip it for the fastest possible
             read when you only need the key/value metadata.
+        full_arrays: keys whose arrays should be returned in full, however long
+            (used for ``tokenizer.ggml.token_type``, which is numeric and bulk
+            reads in microseconds).
+        capture: key -> element indices to pull out of an array that is otherwise
+            skipped. Lands in ``header.captured``. This is how a special token id
+            becomes a token string without materialising the whole vocabulary.
     """
     path = Path(path)
     with open(path, "rb") as fh:
@@ -271,10 +336,23 @@ def read_gguf_header(path: str | Path, *, with_tensors: bool = True) -> GGUFHead
                 kv_count = cur.u64()
 
                 metadata: dict[str, Any] = {}
+                captured: dict[str, dict[int, Any]] = {}
                 for _ in range(kv_count):
                     key = cur.string()
                     vtype = GGUFValueType(cur.u32())
-                    metadata[key] = _read_value(cur, vtype)
+                    if vtype == GGUFValueType.ARRAY:
+                        wanted = capture.get(key) if capture else None
+                        sink: dict[int, Any] = {}
+                        metadata[key] = _read_array(
+                            cur,
+                            full=key in full_arrays,
+                            wanted=wanted,
+                            sink=sink if wanted else None,
+                        )
+                        if sink:
+                            captured[key] = sink
+                    else:
+                        metadata[key] = _read_value(cur, vtype)
 
                 params, types = _read_tensor_info(cur, tensor_count) if with_tensors else (0, {})
             finally:
@@ -287,6 +365,7 @@ def read_gguf_header(path: str | Path, *, with_tensors: bool = True) -> GGUFHead
         metadata=metadata,
         parameter_count=params,
         tensor_types=types,
+        captured=captured,
     )
 
 
