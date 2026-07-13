@@ -1,0 +1,614 @@
+"""Running the models.
+
+Both backends are fed **the prompt string the inspector shows** — never a
+conversation we hand off for someone else to template. That is the whole promise
+of the tool, and it is why we drive llama.cpp through ``/completion`` (raw prompt)
+rather than ``/v1/chat/completions`` (which would apply its own template), and why
+the transformers path tokenizes our rendered text instead of calling
+``apply_chat_template`` again.
+
+One model is resident at a time. VRAM does not multiplex, and a workshop that
+silently loaded a second 15B model beside the first would just OOM.
+"""
+
+from __future__ import annotations
+
+import atexit
+import ctypes
+import json
+import logging
+import os
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from enum import Enum
+
+import httpx
+
+from . import paths
+from .chat import MEDIA_MARKER
+from .discovery import Model
+
+log = logging.getLogger(__name__)
+
+#: How long to wait for a backend to become ready. A cold 15B read off a spinning
+#: disk genuinely takes minutes.
+LOAD_TIMEOUT = 600
+
+#: Generation events sent to the client, as-is, over SSE.
+Event = dict[str, object]
+
+
+class RuntimeState(str, Enum):
+    IDLE = "idle"
+    LOADING = "loading"
+    READY = "ready"
+    ERROR = "error"
+
+
+@dataclass(slots=True)
+class Sampling:
+    temperature: float = 0.8
+    top_p: float = 0.95
+    top_k: int = 40
+    repeat_penalty: float = 1.05
+    max_tokens: int = 512
+    seed: int | None = None
+
+
+@dataclass(slots=True)
+class RuntimeStatus:
+    state: RuntimeState = RuntimeState.IDLE
+    model_id: str | None = None
+    model_name: str | None = None
+    backend: str | None = None
+    detail: str | None = None
+    generating: bool = False
+
+
+class GenerationError(RuntimeError):
+    pass
+
+
+class Runtime(ABC):
+    """A loaded model that can be prompted."""
+
+    def __init__(self, model: Model) -> None:
+        self.model = model
+        self._cancel = threading.Event()
+
+    @abstractmethod
+    def generate(self, prompt: str, media: list[bytes], sampling: Sampling) -> Iterator[Event]: ...
+
+    @abstractmethod
+    def close(self) -> None: ...
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _die_with_parent():
+    """Ask the kernel to SIGTERM the child if we die.
+
+    Without this, a backend that is SIGKILLed (or crashes hard enough to skip
+    atexit) strands a llama-server holding every byte of VRAM it had loaded, and
+    the next run finds the GPU mysteriously full. Linux-only; elsewhere the atexit
+    hook is the whole story.
+
+    libc and the constant are resolved at import time: preexec_fn runs between
+    fork and exec, where doing real work in a threaded process invites deadlock.
+    """
+    if sys.platform != "linux":
+        return None
+
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    except OSError:
+        return None
+
+    PR_SET_PDEATHSIG = 1
+
+    def hook() -> None:
+        libc.prctl(PR_SET_PDEATHSIG, signal.SIGTERM)
+
+    return hook
+
+
+_PDEATHSIG_HOOK = _die_with_parent()
+
+
+# ---------------------------------------------------------------- llama.cpp
+
+
+class LlamaServerRuntime(Runtime):
+    """A llama-server subprocess, driven over HTTP.
+
+    We POST to ``/completion`` with the rendered prompt verbatim. Images ride
+    along in ``multimodal_data``, and mtmd swaps each ``<__media__>`` marker in the
+    prompt for the model's real image tokens.
+    """
+
+    def __init__(self, model: Model, *, n_gpu_layers: int = 999, ctx_size: int = 8192) -> None:
+        super().__init__(model)
+        self.port = _free_port()
+        self.base = f"http://127.0.0.1:{self.port}"
+        self._client = httpx.Client(timeout=httpx.Timeout(None, connect=10))
+
+        binary = paths.llama_binary("llama-server")
+        if not binary.is_file():
+            raise GenerationError("llama.cpp is not built — run scripts/build-llama.sh")
+
+        command = [
+            str(binary),
+            "-m",
+            str(model.path),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(self.port),
+            "-ngl",
+            str(n_gpu_layers),
+            "-c",
+            str(ctx_size),
+            # We never use llama-server's chat endpoints -- we render the template
+            # ourselves and POST a raw prompt to /completion. Leaving jinja on only
+            # creates a way to fail: llama.cpp compiles the model's template at
+            # startup and *refuses to boot* if its parser cannot handle it.
+            # Apriel-1.6 is exactly such a model ("Unable to generate parser for
+            # this template"), and it runs perfectly well here regardless.
+            "--no-jinja",
+        ]
+        if model.projector:
+            # Without this the model is text-only, however many images you send.
+            command += ["--mmproj", str(model.projector.path)]
+
+        # llama.cpp randomises its media marker per process (`<__media_XXXX__>`)
+        # so that text arriving from an untrusted user cannot forge an image slot.
+        # We have to know the marker *before* the server exists -- it goes into the
+        # prompt the renderer builds and the inspector displays -- so pin it.
+        # The trade-off is real but right for a local workbench: type the marker
+        # into a message yourself and you will confuse the tokenizer, and you will
+        # also see it sitting there in the raw context.
+        environment = {**os.environ, "LLAMA_MEDIA_MARKER": MEDIA_MARKER}
+
+        log.info("starting llama-server on :%d for %s", self.port, model.name)
+        self._process = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            env=environment,
+            preexec_fn=_PDEATHSIG_HOOK,  # noqa: PLW1509 — see _die_with_parent
+        )
+        # llama-server is chatty on stderr and that is where load failures show up.
+        # Keep the tail so a failed start can say why.
+        self._log: list[str] = []
+        self._reader = threading.Thread(target=self._drain, daemon=True)
+        self._reader.start()
+
+        try:
+            self._await_ready()
+        except Exception:
+            self.close()
+            raise
+
+    def _drain(self) -> None:
+        assert self._process.stdout is not None
+        for line in self._process.stdout:
+            self._log.append(line.rstrip())
+            del self._log[:-200]
+
+    def _tail(self, lines: int = 12) -> str:
+        return "\n".join(self._log[-lines:])
+
+    def _await_ready(self) -> None:
+        deadline = time.monotonic() + LOAD_TIMEOUT
+        while time.monotonic() < deadline:
+            if self._process.poll() is not None:
+                raise GenerationError(f"llama-server exited while loading:\n{self._tail()}")
+            try:
+                response = self._client.get(f"{self.base}/health", timeout=2)
+                if response.status_code == 200:
+                    return
+            except httpx.HTTPError:
+                pass  # not up yet
+            time.sleep(0.4)
+        raise GenerationError(f"llama-server did not come up within {LOAD_TIMEOUT}s")
+
+    def generate(self, prompt: str, media: list[bytes], sampling: Sampling) -> Iterator[Event]:
+        import base64
+
+        self._cancel.clear()
+
+        # The object form of "prompt" is what carries images. A bare string is the
+        # text-only case.
+        if media:
+            payload_prompt: object = {
+                "prompt_string": prompt,
+                "multimodal_data": [base64.b64encode(blob).decode() for blob in media],
+            }
+        else:
+            payload_prompt = prompt
+
+        payload = {
+            "prompt": payload_prompt,
+            "stream": True,
+            "n_predict": sampling.max_tokens,
+            "temperature": sampling.temperature,
+            "top_p": sampling.top_p,
+            "top_k": sampling.top_k,
+            "repeat_penalty": sampling.repeat_penalty,
+            "cache_prompt": True,
+        }
+        if sampling.seed is not None:
+            payload["seed"] = sampling.seed
+
+        started = time.monotonic()
+        produced = 0
+        text: list[str] = []
+        stop_reason = "eos"
+
+        with self._client.stream("POST", f"{self.base}/completion", json=payload) as response:
+            if response.status_code != 200:
+                response.read()
+                raise GenerationError(f"llama-server rejected the prompt: {response.text}")
+
+            for line in response.iter_lines():
+                if self._cancel.is_set():
+                    stop_reason = "cancelled"
+                    break
+                if not line.startswith("data: "):
+                    continue
+
+                chunk = json.loads(line[6:])
+                if chunk.get("content"):
+                    piece = chunk["content"]
+                    text.append(piece)
+                    produced += 1
+                    yield {"type": "token", "text": piece}
+
+                if chunk.get("stop"):
+                    produced = chunk.get("tokens_predicted", produced)
+                    # llama.cpp reports "eos" | "word" | "limit". Calling a
+                    # truncated generation "eos" would hide the fact that the
+                    # answer was cut off at max_tokens.
+                    stop_reason = {
+                        "limit": "length",
+                        "word": "stop_word",
+                    }.get(chunk.get("stop_type", ""), "eos")
+                    break
+
+        yield _done(text, produced, stop_reason, started)
+
+    def close(self) -> None:
+        self.cancel()
+        self._client.close()
+        if self._process.poll() is None:
+            self._process.terminate()
+            try:
+                self._process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self._process.kill()
+                self._process.wait(timeout=5)
+
+
+# ------------------------------------------------------------- transformers
+
+
+class TransformersRuntime(Runtime):
+    """A model in-process, streamed with TextIteratorStreamer."""
+
+    def __init__(self, model: Model, *, device_map: str = "auto") -> None:
+        super().__init__(model)
+        import torch
+        from transformers import AutoConfig, AutoProcessor, AutoTokenizer
+
+        self._torch = torch
+        path = str(model.path)
+
+        config = AutoConfig.from_pretrained(path)
+        self.is_multimodal = bool(model.modalities) or hasattr(config, "vision_config")
+
+        if self.is_multimodal:
+            from transformers import AutoModelForImageTextToText
+
+            self.processor = AutoProcessor.from_pretrained(path)
+            self.tokenizer = getattr(
+                self.processor, "tokenizer", None
+            ) or AutoTokenizer.from_pretrained(path)
+            loader = AutoModelForImageTextToText
+        else:
+            from transformers import AutoModelForCausalLM
+
+            self.processor = None
+            self.tokenizer = AutoTokenizer.from_pretrained(path)
+            loader = AutoModelForCausalLM
+
+        log.info("loading %s with %s", model.name, loader.__name__)
+        self.net = loader.from_pretrained(path, dtype="auto", device_map=device_map)
+        self.net.eval()
+
+        # accelerate will quietly spill layers to CPU rather than fail when the
+        # weights do not fit in VRAM, and the result is a model that works but
+        # runs ~20x slower. That is worth saying out loud rather than leaving the
+        # user to wonder why a 9B model crawls.
+        placement = getattr(self.net, "hf_device_map", None) or {}
+        offloaded = sum(1 for device in placement.values() if str(device) in ("cpu", "disk"))
+        self.warning: str | None = None
+        if offloaded:
+            self.warning = (
+                f"{offloaded} of {len(placement)} module groups did not fit in VRAM and were "
+                f"offloaded to CPU — generation will be slow. Free some VRAM, or load a "
+                f"quantized GGUF instead."
+            )
+            log.warning("%s: %s", model.name, self.warning)
+
+    def generate(self, prompt: str, media: list[bytes], sampling: Sampling) -> Iterator[Event]:
+        import io
+        from threading import Thread
+
+        from transformers import TextIteratorStreamer
+
+        self._cancel.clear()
+
+        # add_special_tokens=False, always: the chat template has already placed
+        # every special token. Letting the tokenizer add its own is how a prompt
+        # ends up with two BOS.
+        if media and self.processor is not None:
+            from PIL import Image
+
+            images = [Image.open(io.BytesIO(blob)).convert("RGB") for blob in media]
+            # The processor expands the image placeholder the template emitted into
+            # however many tokens this model uses per image, and builds pixel_values.
+            inputs = self.processor(
+                text=prompt, images=images, return_tensors="pt", add_special_tokens=False
+            )
+        else:
+            inputs = self.tokenizer(prompt, return_tensors="pt", add_special_tokens=False)
+
+        inputs = {k: v.to(self.net.device) for k, v in inputs.items()}
+        prompt_tokens = int(inputs["input_ids"].shape[-1])
+
+        streamer = TextIteratorStreamer(
+            self.tokenizer,
+            skip_prompt=True,
+            # Special tokens are not noise here, they are the subject. The only
+            # thing we drop is the trailing stop token, below, so the chat bubble
+            # matches what llama.cpp returns.
+            skip_special_tokens=False,
+        )
+
+        kwargs = dict(
+            **inputs,
+            streamer=streamer,
+            max_new_tokens=sampling.max_tokens,
+            do_sample=sampling.temperature > 0,
+            temperature=sampling.temperature or None,
+            top_p=sampling.top_p,
+            top_k=sampling.top_k,
+            repetition_penalty=sampling.repeat_penalty,
+            stopping_criteria=[_CancelCriteria(self._cancel)],
+        )
+        if sampling.seed is not None:
+            self._torch.manual_seed(sampling.seed)
+
+        errors: list[BaseException] = []
+
+        def run() -> None:
+            try:
+                with self._torch.inference_mode():
+                    self.net.generate(**kwargs)
+            except BaseException as exc:  # noqa: BLE001 — reported to the caller
+                errors.append(exc)
+            finally:
+                streamer.end()
+
+        worker = Thread(target=run, daemon=True)
+        worker.start()
+
+        started = time.monotonic()
+        produced = 0
+        text: list[str] = []
+
+        stop_strings = {t for t in (self.tokenizer.eos_token, self.tokenizer.pad_token) if t}
+
+        for piece in streamer:
+            if not piece:
+                continue
+            # Drop a trailing stop token rather than showing it as generated text.
+            for stop in stop_strings:
+                if piece.endswith(stop):
+                    piece = piece[: -len(stop)]
+            if piece:
+                text.append(piece)
+                produced += 1
+                yield {"type": "token", "text": piece}
+
+        worker.join(timeout=5)
+        if errors:
+            raise GenerationError(f"{type(errors[0]).__name__}: {errors[0]}")
+
+        stop_reason = "cancelled" if self._cancel.is_set() else "eos"
+        event = _done(text, produced, stop_reason, started)
+        event["prompt_tokens"] = prompt_tokens
+        yield event
+
+    def close(self) -> None:
+        self.cancel()
+
+        # Drop every reference without binding one to a local: `net = self.net;
+        # del self.net` looks like it frees the model, but `net` keeps it alive
+        # through the gc.collect() below, so the VRAM never comes back.
+        self.net = None
+        self.processor = None
+        self.tokenizer = None
+
+        import gc
+
+        gc.collect()
+        if self._torch.cuda.is_available():
+            self._torch.cuda.empty_cache()
+
+
+class _CancelCriteria:
+    """StoppingCriteria that watches an Event, so Stop actually stops."""
+
+    def __init__(self, cancel: threading.Event) -> None:
+        self.cancel = cancel
+
+    def __call__(self, input_ids, scores, **kwargs) -> bool:  # noqa: ANN001, ARG002
+        return self.cancel.is_set()
+
+
+def _done(text: list[str], tokens: int, stop_reason: str, started: float) -> Event:
+    elapsed = max(time.monotonic() - started, 1e-6)
+    return {
+        "type": "done",
+        "text": "".join(text),
+        "tokens": tokens,
+        "stop_reason": stop_reason,
+        "elapsed": round(elapsed, 3),
+        "tokens_per_second": round(tokens / elapsed, 1) if tokens else 0.0,
+    }
+
+
+# ------------------------------------------------------------------ manager
+
+
+@dataclass
+class _Slot:
+    runtime: Runtime | None = None
+    status: RuntimeStatus = field(default_factory=RuntimeStatus)
+
+
+class RuntimeManager:
+    """Holds the one resident model."""
+
+    def __init__(self) -> None:
+        self._slot = _Slot()
+        self._lock = threading.Lock()
+        # Held for the duration of a generation, so a second Send cannot interleave
+        # tokens from two requests into one stream.
+        self._generating = threading.Lock()
+
+    def status(self) -> RuntimeStatus:
+        with self._lock:
+            status = self._slot.status
+            return RuntimeStatus(
+                state=status.state,
+                model_id=status.model_id,
+                model_name=status.model_name,
+                backend=status.backend,
+                detail=status.detail,
+                generating=self._generating.locked(),
+            )
+
+    def load(
+        self,
+        model: Model,
+        *,
+        n_gpu_layers: int = 999,
+        ctx_size: int = 8192,
+        device_map: str = "auto",
+    ) -> RuntimeStatus:
+        """Load a model, replacing whatever was resident. Blocking."""
+        with self._lock:
+            if self._slot.status.state == RuntimeState.LOADING:
+                raise GenerationError("a model is already loading")
+            self._unload_locked()
+            self._slot.status = RuntimeStatus(
+                state=RuntimeState.LOADING,
+                model_id=model.id,
+                model_name=model.name,
+                backend=model.backend,
+            )
+
+        try:
+            runtime: Runtime = (
+                LlamaServerRuntime(model, n_gpu_layers=n_gpu_layers, ctx_size=ctx_size)
+                if model.format == "gguf"
+                else TransformersRuntime(model, device_map=device_map)
+            )
+        except Exception as exc:  # noqa: BLE001 — surfaced to the client
+            log.exception("failed to load %s", model.name)
+            with self._lock:
+                self._slot.runtime = None
+                self._slot.status = RuntimeStatus(
+                    state=RuntimeState.ERROR,
+                    model_id=model.id,
+                    model_name=model.name,
+                    backend=model.backend,
+                    detail=str(exc),
+                )
+            return self.status()
+
+        with self._lock:
+            self._slot.runtime = runtime
+            self._slot.status = RuntimeStatus(
+                state=RuntimeState.READY,
+                model_id=model.id,
+                model_name=model.name,
+                backend=model.backend,
+                # A model that loaded but spilled to CPU is "ready" and 20x slow.
+                detail=getattr(runtime, "warning", None),
+            )
+        return self.status()
+
+    def _unload_locked(self) -> None:
+        if self._slot.runtime is not None:
+            try:
+                self._slot.runtime.close()
+            except Exception:  # noqa: BLE001
+                log.exception("error while unloading")
+            self._slot.runtime = None
+        self._slot.status = RuntimeStatus()
+
+    def unload(self) -> RuntimeStatus:
+        with self._lock:
+            self._unload_locked()
+        return self.status()
+
+    def cancel(self) -> None:
+        with self._lock:
+            if self._slot.runtime is not None:
+                self._slot.runtime.cancel()
+
+    def generate(
+        self, model: Model, prompt: str, media: list[bytes], sampling: Sampling
+    ) -> Iterator[Event]:
+        with self._lock:
+            runtime = self._slot.runtime
+            state = self._slot.status
+        if runtime is None or state.state != RuntimeState.READY:
+            raise GenerationError(f"{model.name} is not loaded — load it first")
+        if state.model_id != model.id:
+            raise GenerationError(f"{state.model_name} is loaded, not {model.name}")
+
+        if not self._generating.acquire(blocking=False):
+            raise GenerationError("a generation is already running")
+        try:
+            yield from runtime.generate(prompt, media, sampling)
+        finally:
+            self._generating.release()
+
+
+#: Process-wide. One model, one machine.
+manager = RuntimeManager()
+
+# A llama-server that outlives us keeps every byte of VRAM it loaded. Give it back
+# on the way out -- Ctrl-C, SIGTERM from a supervisor, and unhandled exceptions all
+# run atexit. A SIGKILL does not, which is what _die_with_parent is for.
+atexit.register(manager.unload)

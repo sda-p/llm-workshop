@@ -6,6 +6,22 @@ const PART_TYPES = ["text", "image", "audio", "video"];
 
 type Mode = "text" | "parts" | "json";
 
+/** The backend takes a data: URL and hands the bytes to the model. */
+function readAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+}
+
+function attachmentSize(dataUrl: string): string {
+  // base64 is 4 bytes per 3, near enough for a label.
+  const bytes = (dataUrl.length - dataUrl.indexOf(",") - 1) * 0.75;
+  return bytes >= 1e6 ? `${(bytes / 1e6).toFixed(1)} MB` : `${Math.round(bytes / 1e3)} kB`;
+}
+
 function modeOf(message: Message): Mode {
   return Array.isArray(message.content) ? "parts" : "text";
 }
@@ -147,11 +163,54 @@ export function MessageEditor({ message, index, count, onChange, onRemove, onMov
                     onChange={(e) => updatePart(i, { text: e.target.value })}
                   />
                 ) : (
-                  <input
-                    placeholder="path or url (optional — the template only needs the part to exist)"
-                    value={part.url ?? ""}
-                    onChange={(e) => updatePart(i, { url: e.target.value })}
-                  />
+                  <div style={{ flex: 1, display: "flex", gap: 6, alignItems: "center" }}>
+                    {part.url ? (
+                      <>
+                        {part.type === "image" && (
+                          <img
+                            src={part.url}
+                            alt=""
+                            style={{
+                              height: 44,
+                              width: 44,
+                              objectFit: "cover",
+                              borderRadius: 4,
+                              border: "1px solid var(--border-bright)",
+                            }}
+                          />
+                        )}
+                        <span className="faint mono" style={{ fontSize: 11 }}>
+                          {attachmentSize(part.url)} attached
+                        </span>
+                        <button className="ghost tiny" onClick={() => updatePart(i, { url: "" })}>
+                          clear
+                        </button>
+                      </>
+                    ) : (
+                      <label
+                        className="tiny"
+                        style={{
+                          border: "1px solid var(--border-bright)",
+                          borderRadius: 5,
+                          padding: "4px 9px",
+                          cursor: "pointer",
+                          background: "var(--bg-raised)",
+                          color: "var(--text)",
+                        }}
+                      >
+                        Choose {part.type}…
+                        <input
+                          type="file"
+                          accept={`${part.type}/*`}
+                          style={{ display: "none" }}
+                          onChange={async (e) => {
+                            const file = e.target.files?.[0];
+                            if (file) updatePart(i, { url: await readAsDataUrl(file) });
+                          }}
+                        />
+                      </label>
+                    )}
+                  </div>
                 )}
 
                 <button

@@ -124,6 +124,20 @@ export function Inspector({
           <>
             <UnknownTagBanner render={render} />
 
+            {render.media > 0 && (
+              <div className="banner" style={{ borderColor: "var(--tag-media)" }}>
+                <span>🖼</span>
+                <div>
+                  <strong>
+                    {render.media} attachment{render.media === 1 ? "" : "s"}.
+                  </strong>{" "}
+                  The backend replaces each placeholder with image embeddings on the way in, so
+                  the token count below <em>understates</em> the real prompt — those characters
+                  are never tokenized as text.
+                </div>
+              </div>
+            )}
+
             <div className="stat-row">
               <div className="stat">
                 <span className="stat-value">{render.length.toLocaleString()}</span>

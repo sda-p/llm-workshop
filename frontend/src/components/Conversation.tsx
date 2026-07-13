@@ -1,6 +1,7 @@
-import type { Message } from "../lib/api";
+import type { Message, Sampling } from "../lib/api";
 import { copyToClipboard, download, slugify, toChatML } from "../lib/export";
 import { MessageEditor } from "./MessageEditor";
+import { SamplingPanel } from "./SamplingPanel";
 
 interface Props {
   messages: Message[];
@@ -11,6 +12,14 @@ interface Props {
   onTokenize: (value: boolean) => void;
   modelName: string | null;
   onNotify: (message: string) => void;
+  sampling: Sampling;
+  onSampling: (sampling: Sampling) => void;
+  onSend: () => void;
+  onStop: () => void;
+  canSend: boolean;
+  generating: boolean;
+  /** Speed of the last (or running) generation, shown once tokens arrive. */
+  stats: string | null;
 }
 
 export function Conversation({
@@ -22,6 +31,13 @@ export function Conversation({
   onTokenize,
   modelName,
   onNotify,
+  sampling,
+  onSampling,
+  onSend,
+  onStop,
+  canSend,
+  generating,
+  stats,
 }: Props) {
   function update(index: number, message: Message) {
     onChange(messages.map((m, i) => (i === index ? message : m)));
@@ -56,8 +72,10 @@ export function Conversation({
     onNotify("Exported ChatML");
   }
 
+  // Not a .pane itself: App owns the container so the runtime bar can sit inside
+  // the same column.
   return (
-    <div className="pane">
+    <>
       <div className="pane-header">
         <span className="pane-title">Conversation</span>
         <div className="spacer" />
@@ -92,11 +110,12 @@ export function Conversation({
           padding: "8px 12px",
           borderTop: "1px solid var(--border)",
           display: "flex",
-          gap: 14,
+          gap: 12,
           flexWrap: "wrap",
+          alignItems: "center",
         }}
       >
-        <label className="row" style={{ gap: 5, cursor: "pointer" }}>
+        <label className="row" style={{ gap: 5, cursor: "pointer", fontSize: 12 }}>
           <input
             type="checkbox"
             style={{ width: "auto" }}
@@ -108,7 +127,7 @@ export function Conversation({
 
         <label
           className="row"
-          style={{ gap: 5, cursor: "pointer" }}
+          style={{ gap: 5, cursor: "pointer", fontSize: 12 }}
           title="Tokenising a GGUF spawns llama-tokenize and takes about a second"
         >
           <input
@@ -119,7 +138,30 @@ export function Conversation({
           />
           tokenize
         </label>
+
+        <SamplingPanel sampling={sampling} onChange={onSampling} />
+
+        <div className="spacer" />
+
+        {stats && (
+          <span className="faint mono" style={{ fontSize: 11 }}>
+            {stats}
+          </span>
+        )}
+
+        {generating ? (
+          <button onClick={onStop}>Stop</button>
+        ) : (
+          <button
+            className="primary"
+            onClick={onSend}
+            disabled={!canSend}
+            title={canSend ? "Generate a reply" : "Load the model first"}
+          >
+            Send ⏎
+          </button>
+        )}
       </div>
-    </div>
+    </>
   );
 }

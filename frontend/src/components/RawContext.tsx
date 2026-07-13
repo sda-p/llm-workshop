@@ -32,6 +32,9 @@ export function RawContext({ render, showTokens, hoveredToken, onHoverToken }: P
             "tok",
             segment.token.special ? "special" : "",
             segment.tag === "unknown" ? "in-unknown" : "",
+            // A media placeholder is not really made of these tokens — the
+            // backend swaps it for embeddings. Colour it as what it is.
+            segment.tag === "media" ? "in-media" : "",
             hoveredToken === segment.tokenIndex ? "hot" : "",
           ]
             .filter(Boolean)

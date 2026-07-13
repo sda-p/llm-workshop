@@ -17,6 +17,10 @@
   --tag-special-bg: rgba(72, 199, 142, 0.14);
   --tag-unknown: #ff8f5a;
   --tag-unknown-bg: rgba(255, 143, 90, 0.16);
+  /* A media placeholder is neither good news nor bad: the model never sees these
+     characters at all, so it must not read as a normal token. */
+  --tag-media: #a78bfa;
+  --tag-media-bg: rgba(167, 139, 250, 0.18);
   --danger: #ff6b6b;
 
   --mono: ui-monospace, "SF Mono", "JetBrains Mono", "Fira Code", Menlo, monospace;
@@ -252,6 +256,7 @@ label { color: var(--text-dim); font-size: 13px; }
 .tag { border-radius: 3px; padding: 1px 0; }
 .tag.special { color: var(--tag-special); background: var(--tag-special-bg); }
 .tag.unknown { color: var(--tag-unknown); background: var(--tag-unknown-bg); }
+.tag.media { color: var(--tag-media); background: var(--tag-media-bg); }
 
 /* Token boundaries, drawn over the same offsets. */
 .tok {
@@ -262,6 +267,7 @@ label { color: var(--text-dim); font-size: 13px; }
 }
 .tok.special { color: var(--tag-special); background: var(--tag-special-bg); }
 .tok.in-unknown { color: var(--tag-unknown); background: var(--tag-unknown-bg); }
+.tok.in-media { color: var(--tag-media); background: var(--tag-media-bg); }
 .tok.hot { box-shadow: inset 0 0 0 1px var(--accent); background: var(--accent-dim); }
 
 .token-table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 12px; }
@@ -306,3 +312,8 @@ label { color: var(--text-dim); font-size: 13px; }
 
 .spin { display: inline-block; animation: spin 0.9s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
+
+@keyframes pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}

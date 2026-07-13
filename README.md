@@ -29,8 +29,19 @@ llm-workshop serve       # http://127.0.0.1:8000
 
 ## The workbench
 
-Three panes: pick a model, compose a conversation, and watch what the model
-actually gets.
+Three panes: pick a model, load it, compose a conversation, and watch what the
+model actually gets — then generate from exactly that.
+
+**Load** makes a model resident (one at a time; VRAM doesn't multiplex, and
+loading a second model would just OOM). **Send** streams a reply into the
+conversation, where it becomes an ordinary editable message — so the inspector
+immediately re-renders the *full* context, reply included. **Stop** cuts a
+generation short.
+
+The prompt that gets generated from is produced by the same render path the
+inspector displays, and the stream's first event carries it back. What you were
+shown and what the model was fed are the same string, and there's a test that
+asserts it byte for byte.
 
 - **Raw context** — the rendered prompt, verbatim, with format tags marked. Real
   special tokens are green; tags the vocabulary has never heard of are orange.
@@ -46,6 +57,37 @@ Messages can be plain text, multimodal content parts, or raw JSON — because
 templates branch on keys (`tool_calls`, `reasoning_content`, anything), and the
 point is to see what *your* message does to *this* template. Export the
 conversation as ChatML at any time.
+
+### Images, and why the two backends see different prompts
+
+Attach an image to a message and the two backends genuinely need different things,
+so the renderer produces different text for each — and shows you which:
+
+- **llama.cpp** wants its own `<__media__>` marker where the image goes, with the
+  bytes passed alongside; mtmd swaps the marker for the model's real image tokens
+  at the last moment. (llama.cpp *randomises* that marker per process to stop
+  untrusted text forging an image slot. We pin it with `LLAMA_MEDIA_MARKER`,
+  because the marker has to be known at render time — the inspector shows it.)
+- **transformers** wants the template's own placeholder (`[IMG]`, `<|image_pad|>`,
+  …), which the processor expands into however many tokens that model spends per
+  image.
+
+Either way the placeholder is marked **purple**, and the token count is flagged as
+an *understatement*: those characters are never tokenized as text, so counting them
+would be a lie. Image bytes never enter the prompt — only the placeholder does.
+
+### Generation notes
+
+- A GGUF model runs under `llama-server` with `--no-jinja`. We never use its chat
+  endpoints (we template ourselves and POST a raw prompt to `/completion`), and
+  leaving jinja on only creates a way to fail: llama.cpp compiles the model's
+  template at startup and **refuses to boot** if its parser chokes. Apriel-1.6 is
+  exactly such a model, and it runs fine here.
+- A transformers model loads with `device_map="auto"`, which will quietly spill
+  layers to CPU rather than fail — and then run ~20x slower. When that happens the
+  runtime says so instead of leaving you to wonder.
+- Unloading actually returns the VRAM, and a llama-server child is killed if the
+  backend dies (`PR_SET_PDEATHSIG`), so a crash can't strand your GPU.
 
 ### Working on the UI
 
@@ -177,6 +219,10 @@ with two BOS tokens.
 | `GET /api/models/{id}/tokenizer` | special tokens, and the full control-token set |
 | `POST /api/models/{id}/render` | conversation → raw prompt, tag spans, optional tokens |
 | `POST /api/models/{id}/tokenize` | arbitrary text → token ids, pieces, offsets |
+| `POST /api/models/{id}/load` | make a model resident (evicts the previous one) |
+| `POST /api/models/{id}/chat` | generate, streaming tokens over SSE |
+| `GET /api/runtime` | what's loaded, and whether it's generating |
+| `POST /api/runtime/unload` · `/runtime/stop` | free the VRAM · cut a generation short |
 
 Models are addressed by an opaque id that is looked up in the last scan, so a
 path that was never discovered can't be addressed — path traversal is off the

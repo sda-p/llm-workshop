@@ -1,15 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ApiError,
+  DEFAULT_SAMPLING,
   api,
   type Message,
   type ModelDetail,
   type ModelSummary,
   type RenderResponse,
+  type RuntimeStatus,
+  type Sampling,
 } from "./lib/api";
 import { Conversation } from "./components/Conversation";
 import { Inspector } from "./components/Inspector";
 import { ModelList } from "./components/ModelList";
+import { RuntimeBar } from "./components/RuntimeBar";
 
 const STARTER: Message[] = [
   { role: "system", content: "You are a helpful assistant." },
@@ -36,10 +40,23 @@ export default function App() {
   const [renderError, setRenderError] = useState<ApiError | null>(null);
   const [pending, setPending] = useState(false);
 
+  const [runtime, setRuntime] = useState<RuntimeStatus>({
+    state: "idle",
+    model_id: null,
+    model_name: null,
+    backend: null,
+    detail: null,
+    generating: false,
+  });
+  const [loadBusy, setLoadBusy] = useState(false);
+  const [sampling, setSampling] = useState<Sampling>(DEFAULT_SAMPLING);
+  const [generating, setGenerating] = useState(false);
+  const [stats, setStats] = useState<string | null>(null);
+
   const [toast, setToast] = useState<string | null>(null);
   const notify = useCallback((message: string) => {
     setToast(message);
-    window.setTimeout(() => setToast(null), 2200);
+    window.setTimeout(() => setToast(null), 2600);
   }, []);
 
   // --- models -------------------------------------------------------------
@@ -130,6 +147,95 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [model, messages, addGenerationPrompt, template, tokenize]);
 
+  // --- runtime -------------------------------------------------------------
+
+  useEffect(() => {
+    void api.runtime().then(setRuntime).catch(() => {});
+  }, []);
+
+  async function loadModel() {
+    if (!model) return;
+    setLoadBusy(true);
+    notify(`Loading ${model.name}…`);
+    try {
+      const status = await api.load(model.id);
+      setRuntime(status);
+      notify(status.state === "ready" ? `${model.name} is ready` : `Load failed`);
+    } catch (error) {
+      notify((error as Error).message);
+    } finally {
+      setLoadBusy(false);
+    }
+  }
+
+  async function unloadModel() {
+    setLoadBusy(true);
+    try {
+      setRuntime(await api.unload());
+      notify("Unloaded — VRAM released");
+    } finally {
+      setLoadBusy(false);
+    }
+  }
+
+  // --- generation ----------------------------------------------------------
+
+  const generation = useRef<AbortController | null>(null);
+
+  async function send() {
+    if (!model || generating) return;
+
+    // The assistant turn we are about to stream into. Appended up front so the
+    // tokens have somewhere to land and the user sees it fill.
+    const history = [...messages];
+    setMessages([...history, { role: "assistant", content: "" }]);
+    setGenerating(true);
+    setStats(null);
+
+    const controller = new AbortController();
+    generation.current = controller;
+
+    let text = "";
+    try {
+      for await (const event of api.chat(
+        model.id,
+        { messages: history, add_generation_prompt: true, template, sampling },
+        controller.signal,
+      )) {
+        if (event.type === "token") {
+          text += event.text;
+          // Rewrite the last message in place rather than accumulating state per
+          // token elsewhere: the conversation is the single source of truth, and
+          // the inspector re-renders from it.
+          setMessages([...history, { role: "assistant", content: text }]);
+        } else if (event.type === "done") {
+          setStats(
+            `${event.tokens} tok · ${event.tokens_per_second} tok/s` +
+              (event.stop_reason === "length" ? " · hit max_tokens" : "") +
+              (event.stop_reason === "cancelled" ? " · stopped" : ""),
+          );
+        } else if (event.type === "error") {
+          notify(event.message);
+        }
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) notify((error as Error).message);
+    } finally {
+      generation.current = null;
+      setGenerating(false);
+      void api.runtime().then(setRuntime).catch(() => {});
+    }
+  }
+
+  function stop() {
+    // Tell the backend to stop sampling, then drop the stream. Aborting alone
+    // would leave the model generating into a socket nobody is reading.
+    void api.stop().catch(() => {});
+    generation.current?.abort();
+    generation.current = null;
+    setGenerating(false);
+  }
+
   if (loadError) {
     return (
       <div className="empty">
@@ -153,16 +259,34 @@ export default function App() {
         roots={roots}
       />
 
-      <Conversation
-        messages={messages}
-        onChange={setMessages}
-        addGenerationPrompt={addGenerationPrompt}
-        onAddGenerationPrompt={setAddGenerationPrompt}
-        tokenize={tokenize}
-        onTokenize={setTokenize}
-        modelName={model?.name ?? null}
-        onNotify={notify}
-      />
+      <div className="pane">
+        <RuntimeBar
+          model={model}
+          runtime={runtime}
+          busy={loadBusy}
+          onLoad={() => void loadModel()}
+          onUnload={() => void unloadModel()}
+        />
+        <Conversation
+          messages={messages}
+          onChange={setMessages}
+          addGenerationPrompt={addGenerationPrompt}
+          onAddGenerationPrompt={setAddGenerationPrompt}
+          tokenize={tokenize}
+          onTokenize={setTokenize}
+          modelName={model?.name ?? null}
+          onNotify={notify}
+          sampling={sampling}
+          onSampling={setSampling}
+          onSend={() => void send()}
+          onStop={stop}
+          canSend={
+            !!model && runtime.state === "ready" && runtime.model_id === model.id && !generating
+          }
+          generating={generating}
+          stats={stats}
+        />
+      </div>
 
       <Inspector
         model={model}

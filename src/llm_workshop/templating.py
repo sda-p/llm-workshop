@@ -106,7 +106,7 @@ def build_environment() -> ImmutableSandboxedEnvironment:
 #: every markdown link and code sample.
 TAG_RE = re.compile(r"<\|[^|<>\n]{1,64}\|>")
 
-TagKind = Literal["special", "unknown"]
+TagKind = Literal["special", "unknown", "media"]
 
 
 @dataclass(slots=True)
@@ -122,6 +122,10 @@ class Span:
       often a template/vocabulary mismatch, and always worth seeing. Real models
       ship this way: Apriel-1.6's template emits ``<|begin_system|>`` on every
       turn and its vocabulary has no such token.
+    * ``media`` -- a placeholder that the *backend* replaces with image (or audio)
+      embeddings on its way in. Tokenising it as text is meaningless: the model
+      never sees these characters. Marked so the token view does not pretend
+      otherwise.
     """
 
     start: int
@@ -199,32 +203,48 @@ def render(
         raise TemplateError(f"{type(exc).__name__}: {exc}") from exc
 
 
-def find_tags(text: str, control_tokens: list[str]) -> list[Span]:
+def find_tags(text: str, control_tokens: list[str], media_marker: str | None = None) -> list[Span]:
     """Locate the format tags in a rendered context.
 
-    Two passes. First the real special tokens, matched longest-first so a token
-    that is a prefix of another (``<|im_start|>`` vs ``<|im_start|>assistant``)
-    cannot shadow it. Then anything left over that *looks* like a control tag but
-    is not in the vocabulary -- those get flagged rather than dropped, because a
-    template emitting tags its own model cannot tokenise is precisely the sort of
-    thing you open this tool to find.
+    Three passes, in precedence order.
+
+    First the media marker, if this backend uses one: the characters are a
+    placeholder the backend swaps for image embeddings, so nothing else may claim
+    them and the token view must not count them as text.
+
+    Then the real special tokens, matched longest-first so a token that is a prefix
+    of another (``<|im_start|>`` vs ``<|im_start|>assistant``) cannot shadow it.
+
+    Then anything left over that *looks* like a control tag but is not in the
+    vocabulary -- those get flagged rather than dropped, because a template
+    emitting tags its own model cannot tokenise is precisely the sort of thing you
+    open this tool to find.
     """
     spans: list[Span] = []
     claimed = [False] * len(text)
+
+    def claim(match: re.Match[str], kind: TagKind) -> None:
+        spans.append(Span(match.start(), match.end(), match.group(), kind))
+        for i in range(match.start(), match.end()):
+            claimed[i] = True
+
+    def free(match: re.Match[str]) -> bool:
+        return not any(claimed[i] for i in range(match.start(), match.end()))
+
+    if media_marker:
+        for match in re.finditer(re.escape(media_marker), text):
+            claim(match, "media")
 
     unique = {t for t in control_tokens if t}
     if unique:
         pattern = "|".join(re.escape(t) for t in sorted(unique, key=len, reverse=True))
         for match in re.finditer(pattern, text):
-            spans.append(Span(match.start(), match.end(), match.group(), "special"))
-            for i in range(match.start(), match.end()):
-                claimed[i] = True
+            if free(match):
+                claim(match, "special")
 
     for match in TAG_RE.finditer(text):
-        # Skip anything already covered by a real token match.
-        if any(claimed[i] for i in range(match.start(), match.end())):
-            continue
-        spans.append(Span(match.start(), match.end(), match.group(), "unknown"))
+        if free(match):
+            claim(match, "unknown")
 
     spans.sort(key=lambda s: s.start)
     return spans

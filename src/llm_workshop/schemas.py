@@ -142,7 +142,9 @@ class TagSpan(BaseModel):
     #: "special" -- a real token in this model's vocabulary.
     #: "unknown"  -- looks like a control tag but is not in the vocabulary, so the
     #: model will see it as several ordinary tokens.
-    kind: Literal["special", "unknown"]
+    #: "media"    -- a placeholder the backend swaps for image embeddings; its
+    #: text is never tokenized, so its token_count is not meaningful.
+    kind: Literal["special", "unknown", "media"]
     #: Tokens this tag actually costs; only set when tokenization was requested.
     #: 1 for a real special token; more means the vocabulary is shredding it.
     token_count: int | None = None
@@ -182,6 +184,10 @@ class RenderResponse(BaseModel):
     #: Tags the template emits that the model's vocabulary does not contain.
     #: Non-empty means the template and the vocabulary disagree.
     unknown_tags: list[str] = Field(default_factory=list)
+    #: How many attachments this conversation carries. When non-zero, the token
+    #: count below *understates* the real prompt: each image expands into many
+    #: embeddings at the placeholder, and only the backend knows how many.
+    media: int = 0
     #: Present when `tokenize` was requested.
     tokenization: Tokenization | None = None
 
@@ -196,3 +202,41 @@ class TokenizerResponse(BaseModel):
     #: bos_token, eos_token, ... as the template sees them.
     special: dict[str, str] = Field(default_factory=dict)
     control_tokens: list[str] = Field(default_factory=list)
+
+
+class Sampling(BaseModel):
+    temperature: float = Field(0.8, ge=0.0, le=5.0)
+    top_p: float = Field(0.95, ge=0.0, le=1.0)
+    top_k: int = Field(40, ge=0)
+    repeat_penalty: float = Field(1.05, ge=0.0, le=2.0)
+    max_tokens: int = Field(512, ge=1, le=32768)
+    seed: int | None = None
+
+
+class LoadRequest(BaseModel):
+    #: llama.cpp: layers to put on the GPU. The default offloads everything it can.
+    n_gpu_layers: int = 999
+    ctx_size: int = Field(8192, ge=256)
+    #: transformers: "auto" spreads across GPUs and will spill to CPU rather than
+    #: fail, which is 20x slower. "cuda:0" pins to one card instead.
+    device_map: str = "auto"
+
+
+class RuntimeStatusResponse(BaseModel):
+    state: Literal["idle", "loading", "ready", "error"]
+    model_id: str | None = None
+    model_name: str | None = None
+    backend: str | None = None
+    #: The error, when state is "error".
+    detail: str | None = None
+    generating: bool = False
+
+
+class ChatRequest(RenderRequest):
+    """Exactly a render request, plus sampling.
+
+    Inheriting is the point: the prompt that gets generated from is produced by
+    the same code path, from the same fields, as the one the inspector shows.
+    """
+
+    sampling: Sampling = Field(default_factory=Sampling)

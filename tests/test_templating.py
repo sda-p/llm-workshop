@@ -163,3 +163,25 @@ class TestFindTags:
     def test_no_control_tokens_still_finds_unknown_tags(self):
         spans = find_tags("<|weird|>", [])
         assert [(s.text, s.kind) for s in spans] == [("<|weird|>", "unknown")]
+
+
+class TestMediaTags:
+    def test_the_media_marker_is_its_own_kind(self):
+        """The backend swaps this for image embeddings — the model never sees these
+        characters, so calling them tokens would be a lie."""
+        spans = find_tags("a<__media__>b", [], media_marker="<__media__>")
+
+        assert [(s.text, s.kind) for s in spans] == [("<__media__>", "media")]
+
+    def test_the_marker_wins_over_the_unknown_tag_heuristic(self):
+        spans = find_tags("<|begin_user|><__media__>", ["<|x|>"], media_marker="<__media__>")
+
+        assert [(s.text, s.kind) for s in spans] == [
+            ("<|begin_user|>", "unknown"),
+            ("<__media__>", "media"),
+        ]
+
+    def test_no_marker_means_no_media_tags(self):
+        """A transformers checkpoint keeps its own image token, which really is in
+        the vocabulary — there is no marker to find."""
+        assert find_tags("<__media__>", []) == []

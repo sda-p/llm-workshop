@@ -51,7 +51,8 @@ dependencies = [
 audio = ["soundfile>=0.12", "librosa>=0.10", "num2words>=0.5"]
 video = ["av>=13.0"]
 quant = ["bitsandbytes>=0.45"]
-dev = ["ruff>=0.8", "pytest>=8.0"]
+# playwright drives the *system* chromium (see scripts/), so no browser download.
+dev = ["ruff>=0.8", "pytest>=8.0", "playwright>=1.49"]
 
 [project.scripts]
 llm-workshop = "llm_workshop.cli:main"

@@ -112,6 +112,14 @@ def test_absent_keys_stay_absent(client):
 
 
 def test_multimodal_content_parts_render(client):
+    """These fixtures are GGUF, and for llama.cpp an image part becomes the media
+    marker before the template ever sees it — mtmd swaps the marker for the model's
+    real image tokens at the last moment. So the template's own `<|image|>` branch
+    is *not* what gets sent, and the inspector must show the marker that is.
+
+    (A transformers model keeps the image part, so its template's placeholder does
+    render — see test_media.py.)
+    """
     body = render(
         client,
         "M",
@@ -125,7 +133,7 @@ def test_multimodal_content_parts_render(client):
         ),
     ).json()
 
-    assert body["text"] == "<|image|>what?"
+    assert body["text"] == "<__media__>what?"
 
 
 def test_tools_reach_the_template(client):

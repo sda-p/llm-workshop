@@ -7,20 +7,28 @@ them async would park that I/O on the event loop and stall every other request.
 
 from __future__ import annotations
 
+import json
+import logging
+
 from fastapi import APIRouter, FastAPI, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import __version__, paths
-from .chat import render_for_model, tokenizer_info
+from .chat import MediaError, count_media, prepare_media, render_for_model, tokenizer_info
+from .generation import GenerationError, Sampling, manager
 from .registry import registry
 from .schemas import (
+    ChatRequest,
     Health,
+    LoadRequest,
     ModelDetail,
     ModelList,
     ModelSummary,
     RenderRequest,
     RenderResponse,
+    RuntimeStatusResponse,
     TagSpan,
     Token,
     Tokenization,
@@ -29,6 +37,8 @@ from .schemas import (
 )
 from .templating import TemplateError
 from .tokenization import TokenizerUnavailable, tokenize
+
+log = logging.getLogger(__name__)
 
 #: The dev frontend runs on its own port, so it needs to be allowed through CORS.
 #: Everything is bound to localhost; this is a local tool, not a service.
@@ -121,7 +131,15 @@ def render_chat(model_id: str, request: RenderRequest) -> RenderResponse:
     # absent key stays absent, and templates branch on that.
     messages = [m.model_dump(exclude_unset=True) for m in request.messages]
 
+    attachments = count_media(messages)
+
     try:
+        # The same preparation the chat endpoint does, so what is shown here is
+        # what would be generated from -- including the media marker on the
+        # llama.cpp path. require_data=False: you are still composing, and an
+        # image part you have not attached a file to yet should show you where the
+        # image will go rather than blanking the inspector.
+        messages, _media = prepare_media(model, messages, require_data=False)
         rendered, tokens = render_for_model(
             model,
             messages,
@@ -137,6 +155,8 @@ def render_chat(model_id: str, request: RenderRequest) -> RenderResponse:
             status_code=422,
             detail={"detail": exc.message, "line": exc.line},
         ) from exc
+    except MediaError as exc:
+        raise HTTPException(status_code=422, detail={"detail": str(exc), "line": None}) from exc
     except TokenizerUnavailable as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
@@ -149,6 +169,7 @@ def render_chat(model_id: str, request: RenderRequest) -> RenderResponse:
             for s in rendered.tags
         ],
         unknown_tags=rendered.unknown_tags,
+        media=attachments,
         tokenization=_tokenization(tokens) if tokens else None,
     )
 
@@ -178,6 +199,114 @@ def tokenize_text(model_id: str, request: TokenizeRequest) -> Tokenization:
     except TokenizerUnavailable as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     return _tokenization(result)
+
+
+@api.get("/runtime", response_model=RuntimeStatusResponse)
+def runtime_status() -> RuntimeStatusResponse:
+    return _status()
+
+
+def _status() -> RuntimeStatusResponse:
+    status = manager.status()
+    return RuntimeStatusResponse(
+        state=status.state.value,
+        model_id=status.model_id,
+        model_name=status.model_name,
+        backend=status.backend,
+        detail=status.detail,
+        generating=status.generating,
+    )
+
+
+@api.post("/models/{model_id}/load", response_model=RuntimeStatusResponse)
+def load_model(model_id: str, request: LoadRequest | None = None) -> RuntimeStatusResponse:
+    """Make a model resident, evicting whatever was there.
+
+    Blocking: loading a 15B checkpoint is a minutes-long operation and the client
+    wants to know when it finished, not that it started.
+    """
+    model = _lookup(model_id)
+    options = request or LoadRequest()
+    try:
+        manager.load(
+            model,
+            n_gpu_layers=options.n_gpu_layers,
+            ctx_size=options.ctx_size,
+            device_map=options.device_map,
+        )
+    except GenerationError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return _status()
+
+
+@api.post("/runtime/unload", response_model=RuntimeStatusResponse)
+def unload_model() -> RuntimeStatusResponse:
+    manager.unload()
+    return _status()
+
+
+@api.post("/runtime/stop", response_model=RuntimeStatusResponse)
+def stop_generation() -> RuntimeStatusResponse:
+    """Cut a generation short. The stream ends with stop_reason "cancelled"."""
+    manager.cancel()
+    return _status()
+
+
+@api.post("/models/{model_id}/chat")
+def chat(model_id: str, request: ChatRequest) -> StreamingResponse:
+    """Generate, streaming tokens over SSE.
+
+    The prompt is built by the same render path the inspector uses, and is sent
+    back as the first event — so what you were shown and what the model was fed
+    are the same string, and you can check.
+    """
+    model = _lookup(model_id)
+    messages = [m.model_dump(exclude_unset=True) for m in request.messages]
+
+    try:
+        messages, media = prepare_media(model, messages)
+        rendered, _ = render_for_model(
+            model,
+            messages,
+            add_generation_prompt=request.add_generation_prompt,
+            tools=request.tools,
+            documents=request.documents,
+            template_override=request.template,
+            extra=request.extra,
+        )
+    except TemplateError as exc:
+        raise HTTPException(
+            status_code=422, detail={"detail": exc.message, "line": exc.line}
+        ) from exc
+    except MediaError as exc:
+        raise HTTPException(status_code=422, detail={"detail": str(exc), "line": None}) from exc
+
+    sampling = Sampling(**request.sampling.model_dump())
+
+    def events():
+        start = {
+            "type": "start",
+            "prompt": rendered.text,
+            "prompt_chars": rendered.length,
+            "media": len(media),
+            "backend": model.backend,
+        }
+        yield f"data: {json.dumps(start)}\n\n"
+        try:
+            for event in manager.generate(model, rendered.text, media, sampling):
+                yield f"data: {json.dumps(event)}\n\n"
+        except GenerationError as exc:
+            yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
+        except Exception as exc:  # noqa: BLE001 — the stream is the only channel left
+            log.exception("generation failed")
+            failure = {"type": "error", "message": f"{type(exc).__name__}: {exc}"}
+            yield f"data: {json.dumps(failure)}\n\n"
+
+    return StreamingResponse(
+        events(),
+        media_type="text/event-stream",
+        headers={"cache-control": "no-cache", "x-accel-buffering": "no"},
+    )
 
 
 def create_app() -> FastAPI:
