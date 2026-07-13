@@ -64,6 +64,13 @@ class TokenizerInfo:
     special: dict[str, str] = field(default_factory=dict)
     #: Every control/special token string, for highlighting format tags.
     control_tokens: list[str] = field(default_factory=list)
+    #: The same tokens by id, for marking them in a tokenization.
+    #:
+    #: Not derivable from the tokenizer at inspection time: transformers'
+    #: ``all_special_ids`` covers only the registered special-token map, so it
+    #: reports <|im_start|> as *not* special even though it is an added token the
+    #: template emits on every turn. One source of truth for both consumers.
+    control_ids: set[int] = field(default_factory=set)
     source: str | None = None
 
     def template_vars(self) -> dict[str, Any]:
@@ -107,7 +114,13 @@ def _gguf_tokenizer_info(path: Path, metadata: dict[str, Any]) -> TokenizerInfo:
     special = {name: tokens[token_id] for name, token_id in ids.items() if token_id in tokens}
     control = [tokens[i] for i in control_indices if i in tokens]
 
-    return TokenizerInfo(special=special, control_tokens=control, source="gguf")
+    return TokenizerInfo(
+        special=special,
+        control_tokens=control,
+        # In GGUF a token's index *is* its id.
+        control_ids=set(control_indices) | set(ids.values()),
+        source="gguf",
+    )
 
 
 def _token_string(value: Any) -> str | None:
@@ -144,9 +157,15 @@ def _hf_tokenizer_info(directory: Path) -> TokenizerInfo:
             special[key] = token
 
     control: list[str] = []
+    control_ids: set[int] = set()
     seen: set[str] = set()
 
-    def add(token: str | None) -> None:
+    def add(token: str | None, token_id: Any = None) -> None:
+        if isinstance(token_id, (int, str)):
+            try:
+                control_ids.add(int(token_id))
+            except ValueError:
+                pass
         if token and token not in seen:
             seen.add(token)
             control.append(token)
@@ -154,12 +173,12 @@ def _hf_tokenizer_info(directory: Path) -> TokenizerInfo:
     # Control tokens come from three places, and no single one is sufficient:
     #
     # 1. added_tokens_decoder in tokenizer_config.json -- present on many
-    #    checkpoints, absent on plenty of others.
+    #    checkpoints, absent on plenty of others. Keyed by token id.
     decoder = config.get("added_tokens_decoder")
     if isinstance(decoder, dict):
-        for entry in decoder.values():
+        for token_id, entry in decoder.items():
             if isinstance(entry, dict) and entry.get("special"):
-                add(_token_string(entry))
+                add(_token_string(entry), token_id)
 
     # 2. added_tokens in tokenizer.json. Some checkpoints carry their special
     #    tokens *only* here -- including <|im_start|>, which their template emits
@@ -168,7 +187,7 @@ def _hf_tokenizer_info(directory: Path) -> TokenizerInfo:
     #    off the scan path.
     for entry in _load_json(directory / "tokenizer.json").get("added_tokens") or []:
         if isinstance(entry, dict) and entry.get("special"):
-            add(_token_string(entry))
+            add(_token_string(entry), entry.get("id"))
 
     # 3. Loose *_token keys: image_token, vision_bos_token, audio_token, ... These
     #    are the multimodal placeholders, and they show up in a rendered context
@@ -188,6 +207,7 @@ def _hf_tokenizer_info(directory: Path) -> TokenizerInfo:
     return TokenizerInfo(
         special=special,
         control_tokens=control[:MAX_CONTROL_TOKENS],
+        control_ids=control_ids,
         source="tokenizer_config.json",
     )
 

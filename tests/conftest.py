@@ -18,12 +18,18 @@ from gguf import GGUFWriter
 TINY_TEMPLATE = "{% for m in messages %}<|{{ m.role }}|>{{ m.content }}{% endfor %}"
 
 
+#: gguf.TokenType
+NORMAL, CONTROL = 1, 3
+
+
 def write_gguf(
     path: Path,
     *,
     arch: str = "llama",
     name: str = "Tiny Test Model",
     vocab_size: int = 0,
+    tokens: list[str] | None = None,
+    token_types: list[int] | None = None,
     chat_template: str | None = TINY_TEMPLATE,
     file_type: int = 15,  # MOSTLY_Q4_K_M
     context_length: int = 4096,
@@ -35,7 +41,10 @@ def write_gguf(
     writer.add_context_length(context_length)
     if chat_template is not None:
         writer.add_chat_template(chat_template)
-    if vocab_size:
+    if tokens is not None:
+        writer.add_token_list(tokens)
+        writer.add_token_types(token_types or [NORMAL] * len(tokens))
+    elif vocab_size:
         writer.add_token_list([f"tok{i}" for i in range(vocab_size)])
     for key, value in (extra or {}).items():
         if isinstance(value, bool):

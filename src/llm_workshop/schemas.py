@@ -130,6 +130,9 @@ class RenderRequest(BaseModel):
     template: str | None = None
     #: Extra variables dropped into the template's scope.
     extra: dict[str, Any] | None = None
+    #: Also run the rendered text through the model's own tokenizer, and annotate
+    #: each tag with the number of tokens it costs.
+    tokenize: bool = False
 
 
 class TagSpan(BaseModel):
@@ -140,6 +143,31 @@ class TagSpan(BaseModel):
     #: "unknown"  -- looks like a control tag but is not in the vocabulary, so the
     #: model will see it as several ordinary tokens.
     kind: Literal["special", "unknown"]
+    #: Tokens this tag actually costs; only set when tokenization was requested.
+    #: 1 for a real special token; more means the vocabulary is shredding it.
+    token_count: int | None = None
+
+
+class Token(BaseModel):
+    id: int
+    piece: str
+    #: Offsets into the rendered text, so a token lines up with the tag it came
+    #: from. Null if the backend could not establish alignment.
+    start: int | None = None
+    end: int | None = None
+    special: bool = False
+
+
+class Tokenization(BaseModel):
+    backend: str
+    count: int
+    #: True when every token carries an exact offset into the source text.
+    aligned: bool
+    tokens: list[Token] = Field(default_factory=list)
+
+
+class TokenizeRequest(BaseModel):
+    text: str
 
 
 class RenderResponse(BaseModel):
@@ -154,6 +182,8 @@ class RenderResponse(BaseModel):
     #: Tags the template emits that the model's vocabulary does not contain.
     #: Non-empty means the template and the vocabulary disagree.
     unknown_tags: list[str] = Field(default_factory=list)
+    #: Present when `tokenize` was requested.
+    tokenization: Tokenization | None = None
 
 
 class TemplateErrorResponse(BaseModel):

@@ -128,6 +128,10 @@ class Span:
     end: int
     text: str
     kind: TagKind = "special"
+    #: How many tokens this tag actually costs. Filled in only when the caller
+    #: asked for tokenization. A `special` tag should be 1; an `unknown` one is
+    #: however many pieces the vocabulary shreds it into.
+    token_count: int | None = None
 
 
 @dataclass(slots=True)

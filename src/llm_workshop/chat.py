@@ -7,6 +7,7 @@ from typing import Any
 
 from .discovery import Model
 from .templating import Rendered, TemplateError, find_tags, render
+from .tokenization import Tokenization, count_tokens_in_span, tokenize
 from .tokenizer_info import TokenizerInfo, for_model
 
 #: Resolving GGUF special tokens means re-reading the header, so hold on to the
@@ -43,12 +44,16 @@ def render_for_model(
     documents: list[dict[str, Any]] | None = None,
     template_override: str | None = None,
     extra: dict[str, Any] | None = None,
-) -> Rendered:
+    with_tokens: bool = False,
+) -> tuple[Rendered, Tokenization | None]:
     """Render a conversation with the model's template, or one supplied by hand.
 
     The result is the raw prompt string, tags and all -- not a cleaned-up view of
     it. That string is what we hand to the backend verbatim, so what the inspector
     shows and what the model sees cannot diverge.
+
+    With ``with_tokens``, the text is also run through the model's own tokenizer
+    and every tag is annotated with the number of tokens it really costs.
     """
     source = template_override if template_override is not None else model.chat_template
     if source is None:
@@ -67,10 +72,19 @@ def render_for_model(
         extra=extra,
     )
 
-    return Rendered(
+    rendered = Rendered(
         text=text,
         template_source=(
             "override" if template_override is not None else (model.chat_template_source or "model")
         ),
         tags=find_tags(text, info.control_tokens),
     )
+
+    if not with_tokens:
+        return rendered, None
+
+    tokens = tokenize(model, text, info)
+    if tokens.aligned:
+        for tag in rendered.tags:
+            tag.token_count = count_tokens_in_span(tokens.tokens, tag.start, tag.end)
+    return rendered, tokens

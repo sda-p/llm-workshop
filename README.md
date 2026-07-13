@@ -109,6 +109,33 @@ turn, and **none of the three exist in its vocabulary** — while `<|end|>` and
 `[BEGIN FINAL RESPONSE]`, in the same prompt, are real tokens. Finding that sort
 of thing is what this tool is for, so it gets flagged rather than hidden.
 
+## Token IDs
+
+Pass `"tokenize": true` to `/render` (or POST text to `/tokenize`) and every
+token comes back with its id, its piece, its byte offsets into the rendered text,
+and whether the vocabulary considers it special. Because tags and tokens share an
+offset space, each tag is annotated with what it *actually costs*:
+
+```
+[special] '<s>'                    = 1 token
+[special] '[BEGIN FINAL RESPONSE]' = 1 token
+[unknown] '<|begin_system|>'       = 6 tokens   <-- ' <' '|' 'begin' '_system' '|' '>'
+[unknown] '<|begin_user|>'         = 6 tokens
+[unknown] '<|begin_assistant|>'    = 7 tokens
+```
+
+A `special` tag should cost 1. Anything more means the model is reading your
+format markers as prose.
+
+GGUF models tokenize through `llama-tokenize`, which loads the model
+`vocab_only` — 0.9 s and 360 MB even on an 8.8 GB checkpoint, because the weights
+are never touched. It's the same tokenizer the model will actually run with, which
+is the entire point; reimplementing BPE/SPM in Python to avoid the subprocess
+would just be a new way to be wrong. transformers checkpoints use their own fast
+tokenizer, with `add_special_tokens=False` — the template has already placed every
+special token, and letting the tokenizer add its own on top is how prompts end up
+with two BOS tokens.
+
 ## API
 
 | Endpoint | Purpose |
@@ -119,7 +146,8 @@ of thing is what this tool is for, so it gets flagged rather than hidden.
 | `GET /api/models/{id}` | full detail: chat template, projector, raw metadata |
 | `GET /api/models/{id}/chat-template` | the template verbatim, as `text/plain` |
 | `GET /api/models/{id}/tokenizer` | special tokens, and the full control-token set |
-| `POST /api/models/{id}/render` | conversation → raw prompt, with tag spans |
+| `POST /api/models/{id}/render` | conversation → raw prompt, tag spans, optional tokens |
+| `POST /api/models/{id}/tokenize` | arbitrary text → token ids, pieces, offsets |
 
 Models are addressed by an opaque id that is looked up in the last scan, so a
 path that was never discovered can't be addressed — path traversal is off the

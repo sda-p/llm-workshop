@@ -21,9 +21,13 @@ from .schemas import (
     RenderRequest,
     RenderResponse,
     TagSpan,
+    Token,
+    Tokenization,
+    TokenizeRequest,
     TokenizerResponse,
 )
 from .templating import TemplateError
+from .tokenization import TokenizerUnavailable, tokenize
 
 #: The dev frontend runs on its own port, so it needs to be allowed through CORS.
 #: Everything is bound to localhost; this is a local tool, not a service.
@@ -117,7 +121,7 @@ def render_chat(model_id: str, request: RenderRequest) -> RenderResponse:
     messages = [m.model_dump(exclude_unset=True) for m in request.messages]
 
     try:
-        rendered = render_for_model(
+        rendered, tokens = render_for_model(
             model,
             messages,
             add_generation_prompt=request.add_generation_prompt,
@@ -125,20 +129,54 @@ def render_chat(model_id: str, request: RenderRequest) -> RenderResponse:
             documents=request.documents,
             template_override=request.template,
             extra=request.extra,
+            with_tokens=request.tokenize,
         )
     except TemplateError as exc:
         raise HTTPException(
             status_code=422,
             detail={"detail": exc.message, "line": exc.line},
         ) from exc
+    except TokenizerUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     return RenderResponse(
         text=rendered.text,
         length=rendered.length,
         template_source=rendered.template_source,
-        tags=[TagSpan(start=s.start, end=s.end, text=s.text, kind=s.kind) for s in rendered.tags],
+        tags=[
+            TagSpan(start=s.start, end=s.end, text=s.text, kind=s.kind, token_count=s.token_count)
+            for s in rendered.tags
+        ],
         unknown_tags=rendered.unknown_tags,
+        tokenization=_tokenization(tokens) if tokens else None,
     )
+
+
+def _tokenization(result) -> Tokenization:
+    return Tokenization(
+        backend=result.backend,
+        count=result.count,
+        aligned=result.aligned,
+        tokens=[
+            Token(id=t.id, piece=t.piece, start=t.start, end=t.end, special=t.special)
+            for t in result.tokens
+        ],
+    )
+
+
+@api.post("/models/{model_id}/tokenize", response_model=Tokenization)
+def tokenize_text(model_id: str, request: TokenizeRequest) -> Tokenization:
+    """Tokenise arbitrary text with the model's own tokenizer.
+
+    Feed it a raw context you pasted or hand-edited, and see exactly how the model
+    will break it up -- no rendering, no template involved.
+    """
+    model = _lookup(model_id)
+    try:
+        result = tokenize(model, request.text, tokenizer_info(model))
+    except TokenizerUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return _tokenization(result)
 
 
 def create_app() -> FastAPI:
