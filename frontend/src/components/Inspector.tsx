@@ -126,14 +126,14 @@ export function Inspector({
 
             {render.media > 0 && (
               <div className="banner" style={{ borderColor: "var(--tag-media)" }}>
-                <span>🖼</span>
+                <span>◈</span>
                 <div>
                   <strong>
                     {render.media} attachment{render.media === 1 ? "" : "s"}.
                   </strong>{" "}
-                  The backend replaces each placeholder with image embeddings on the way in, so
-                  the token count below <em>understates</em> the real prompt — those characters
-                  are never tokenized as text.
+                  The backend replaces each placeholder with the encoder's embeddings on the way
+                  in — 256 tokens for an image, 25 per second of audio — so the token count below{" "}
+                  <em>understates</em> the real prompt.
                 </div>
               </div>
             )}

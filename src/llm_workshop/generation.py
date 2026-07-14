@@ -32,8 +32,8 @@ from enum import Enum
 import httpx
 
 from . import paths
-from .chat import MEDIA_MARKER
 from .discovery import Model
+from .media import MEDIA_MARKER, Media, decode_audio, load_image
 
 log = logging.getLogger(__name__)
 
@@ -88,7 +88,7 @@ class Runtime(ABC):
         self._cancel = threading.Event()
 
     @abstractmethod
-    def generate(self, prompt: str, media: list[bytes], sampling: Sampling) -> Iterator[Event]: ...
+    def generate(self, prompt: str, media: list[Media], sampling: Sampling) -> Iterator[Event]: ...
 
     @abstractmethod
     def close(self) -> None: ...
@@ -336,17 +336,18 @@ class LlamaServerRuntime(Runtime):
             time.sleep(0.4)
         raise GenerationError(f"llama-server did not come up within {LOAD_TIMEOUT}s")
 
-    def generate(self, prompt: str, media: list[bytes], sampling: Sampling) -> Iterator[Event]:
+    def generate(self, prompt: str, media: list[Media], sampling: Sampling) -> Iterator[Event]:
         import base64
 
         self._cancel.clear()
 
-        # The object form of "prompt" is what carries images. A bare string is the
-        # text-only case.
+        # The object form of "prompt" is what carries attachments. mtmd sniffs the
+        # bytes to tell a picture from a sound, so image and audio ride the same
+        # channel here -- unlike the transformers side.
         if media:
             payload_prompt: object = {
                 "prompt_string": prompt,
-                "multimodal_data": [base64.b64encode(blob).decode() for blob in media],
+                "multimodal_data": [base64.b64encode(item.data).decode() for item in media],
             }
         else:
             payload_prompt = prompt
@@ -470,6 +471,12 @@ class TransformersRuntime(Runtime):
             self.tokenizer = AutoTokenizer.from_pretrained(path)
             loader = AutoModelForCausalLM
 
+        # The rate the audio encoder was trained at -- ask it, never assume.
+        # Resample to anything else and the model hears the sound at the wrong
+        # speed, which it will happily describe rather than complain about.
+        extractor = getattr(self.processor, "feature_extractor", None)
+        self.audio_sample_rate = int(getattr(extractor, "sampling_rate", 16000) or 16000)
+
         log.info(
             "loading %s with %s (dtype=%s, %s)",
             model.name,
@@ -503,8 +510,7 @@ class TransformersRuntime(Runtime):
         if used:
             self.placement = ", ".join(sorted(f"cuda:{d}" if d.isdigit() else d for d in used))
 
-    def generate(self, prompt: str, media: list[bytes], sampling: Sampling) -> Iterator[Event]:
-        import io
+    def generate(self, prompt: str, media: list[Media], sampling: Sampling) -> Iterator[Event]:
         from threading import Thread
 
         from transformers import TextIteratorStreamer
@@ -515,13 +521,25 @@ class TransformersRuntime(Runtime):
         # every special token. Letting the tokenizer add its own is how a prompt
         # ends up with two BOS.
         if media and self.processor is not None:
-            from PIL import Image
+            # `images=` and `audio=` are separate arguments, and the processor pairs
+            # the Nth image with the Nth image placeholder in the text. So the
+            # payloads have to be split by kind, in order.
+            attachments: dict[str, list] = {}
+            images = [load_image(m.data) for m in media if m.kind == "image"]
+            if images:
+                attachments["images"] = images
 
-            images = [Image.open(io.BytesIO(blob)).convert("RGB") for blob in media]
-            # The processor expands the image placeholder the template emitted into
-            # however many tokens this model uses per image, and builds pixel_values.
+            sounds = [
+                decode_audio(m.data, self.audio_sample_rate) for m in media if m.kind == "audio"
+            ]
+            if sounds:
+                attachments["audio"] = sounds
+
+            # The processor expands each placeholder the template emitted into
+            # however many tokens this model spends per image or per second of
+            # audio, and builds the pixel_values / input_features to match.
             inputs = self.processor(
-                text=prompt, images=images, return_tensors="pt", add_special_tokens=False
+                text=prompt, **attachments, return_tensors="pt", add_special_tokens=False
             )
         else:
             inputs = self.tokenizer(prompt, return_tensors="pt", add_special_tokens=False)
@@ -799,7 +817,7 @@ class RuntimeManager:
                 self._slot.runtime.cancel()
 
     def generate(
-        self, model: Model, prompt: str, media: list[bytes], sampling: Sampling
+        self, model: Model, prompt: str, media: list[Media], sampling: Sampling
     ) -> Iterator[Event]:
         with self._lock:
             runtime = self._slot.runtime

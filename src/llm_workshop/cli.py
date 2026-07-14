@@ -49,7 +49,18 @@ def _check_torch(failures: list[str]) -> None:
 
 
 def _check_python_stack(failures: list[str]) -> None:
-    for pkg in ("transformers", "tokenizers", "accelerate", "jinja2", "fastapi"):
+    # soundfile and soxr are core: a model that can hear is no use if the tool
+    # cannot read a WAV, or hands the encoder the wrong sample rate.
+    for pkg in (
+        "transformers",
+        "tokenizers",
+        "accelerate",
+        "jinja2",
+        "fastapi",
+        "pillow",
+        "soundfile",
+        "soxr",
+    ):
         version = _pkg_version(pkg)
         if version is None:
             failures.append(f"{pkg} is not installed — run scripts/install.sh")
@@ -57,7 +68,7 @@ def _check_python_stack(failures: list[str]) -> None:
         else:
             print(f"  {OK} {pkg} {version}")
 
-    for pkg, why in (("soundfile", "audio input"), ("av", "video input")):
+    for pkg, why in (("av", "video input"),):
         version = _pkg_version(pkg)
         if version is None:
             print(f"  {MEH} {pkg} not installed — {why} disabled")

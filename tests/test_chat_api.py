@@ -11,7 +11,7 @@ import base64
 import json
 
 import pytest
-from conftest import write_gguf
+from conftest import write_gguf, write_mmproj
 from fastapi.testclient import TestClient
 from test_generation import FakeRuntime
 
@@ -47,6 +47,9 @@ class EchoRuntime(FakeRuntime):
 def client(models_dir, monkeypatch):
     models_dir.mkdir(parents=True)
     write_gguf(models_dir / "m.gguf", name="M", chat_template=CHATML)
+    # A projector, so the model can actually see — attachments are refused for a
+    # model with no encoder for them, which is the point of test_media.py.
+    write_mmproj(models_dir / "mmproj-m.gguf")
 
     monkeypatch.setattr("llm_workshop.generation.LlamaServerRuntime", EchoRuntime)
     manager = RuntimeManager()

@@ -3,7 +3,7 @@
 Tools for testing and validating local LLMs.
 
 - Load a model directory with either **llama.cpp** or **transformers**
-- Multimodal chat using the model's own Jinja chat template — or one you override by hand
+- Multimodal chat (image + audio) using the model's own Jinja chat template — or one you override by hand
 - Inspect the **raw context** the model actually sees, with format tags left un-filtered
 - Inspect **token IDs** for any turn
 - Export chats as ChatML
@@ -87,23 +87,35 @@ tick it and its body is replaced (on the AST, not by mangling source text) with 
 passthrough of its first argument. That's the model's intended use vs. an
 out-of-distribution stress test, one checkbox apart.
 
-### Images, and why the two backends see different prompts
+### Attachments: images and audio
 
-Attach an image to a message and the two backends genuinely need different things,
-so the renderer produces different text for each — and shows you which:
+Add an **image** or **audio** part to a message and attach a file. Audio is
+decoded, downmixed to mono and resampled to whatever rate the model's encoder was
+trained at (16 kHz, always, in practice) — hand an encoder a 48 kHz stereo MP3
+unchanged and it doesn't complain, it just hears your file at the wrong speed and
+describes *that*. WAV, FLAC, OGG and MP3 all read.
 
-- **llama.cpp** wants its own `<__media__>` marker where the image goes, with the
-  bytes passed alongside; mtmd swaps the marker for the model's real image tokens
-  at the last moment. (llama.cpp *randomises* that marker per process to stop
-  untrusted text forging an image slot. We pin it with `LLAMA_MEDIA_MARKER`,
-  because the marker has to be known at render time — the inspector shows it.)
-- **transformers** wants the template's own placeholder (`[IMG]`, `<|image_pad|>`,
-  …), which the processor expands into however many tokens that model spends per
-  image.
+The two backends genuinely need different things, so the renderer produces
+different text for each — and shows you which:
 
-Either way the placeholder is marked **purple**, and the token count is flagged as
-an *understatement*: those characters are never tokenized as text, so counting them
-would be a lie. Image bytes never enter the prompt — only the placeholder does.
+- **llama.cpp** wants its own `<__media__>` marker where the attachment goes, with
+  the bytes passed alongside; mtmd works out from the bytes whether it's looking at
+  a picture or a sound. (llama.cpp *randomises* that marker per process to stop
+  untrusted text forging a media slot. We pin it with `LLAMA_MEDIA_MARKER`, because
+  the marker has to be known at render time — the inspector shows it.)
+- **transformers** wants the template's own placeholder (`[IMG]`, `<|audio|>`, …)
+  *and* the payloads split by kind, because `images=` and `audio=` are different
+  arguments to the processor. So the kind survives the whole trip; a bare
+  `list[bytes]` couldn't do it.
+
+Either way the placeholder is marked and the token count is flagged as an
+*understatement*: the encoder replaces it with far more than it looks (256 tokens
+per image; 25 per second of audio), and those characters are never tokenized as
+text. Payloads never enter the prompt — only the placeholder does.
+
+Attaching audio to a model with no audio encoder is refused, with a reason. It
+would otherwise produce a placeholder nothing ever fills, and an answer invented
+out of nothing.
 
 ## Loading: where a model goes, and in what precision
 

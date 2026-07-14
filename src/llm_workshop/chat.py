@@ -2,47 +2,27 @@
 
 from __future__ import annotations
 
-import base64
-import binascii
-import re
 import threading
 from dataclasses import dataclass, field
 from typing import Any
 
 from .discovery import Model
+from .media import (
+    KIND_OF,
+    MEDIA_MARKER,
+    MEDIA_TYPES,
+    SUPPORTED_KINDS,
+    Media,
+    MediaError,
+    decode_payload,
+)
 from .template_analysis import TemplateInterface, analyze, compile_with_neutralized
 from .templating import Rendered, TemplateError, find_tags, render
 from .tokenization import Tokenization, count_tokens_in_span, tokenize
 from .tokenizer_info import TokenizerInfo, for_model
 
-#: llama.cpp's mtmd marker. Its server replaces every image part with this string
-#: *before* applying a template, then swaps the marker for the model's real image
-#: tokens at tokenisation time. So a prompt bound for llama.cpp must carry the
-#: marker, not the `[IMG]` (or whatever) that the template would emit.
-#: Overridable in llama.cpp via LLAMA_MEDIA_MARKER; we use the default.
-MEDIA_MARKER = "<__media__>"
-
-#: Content-part types that carry a payload rather than text.
-MEDIA_TYPES = {"image", "image_url", "audio", "input_audio", "video", "input_video"}
-
-_DATA_URL = re.compile(r"^data:[^;,]*(;base64)?,", re.IGNORECASE)
-
-
-class MediaError(ValueError):
-    """An attachment could not be decoded."""
-
-
-def _decode(part: dict[str, Any]) -> bytes:
-    """Pull the bytes out of a content part (a data: URL, or bare base64)."""
-    raw = part.get("url") or part.get("data")
-    if not isinstance(raw, str) or not raw:
-        raise MediaError(f"{part.get('type')} part has no data — attach a file")
-
-    payload = _DATA_URL.sub("", raw, count=1)
-    try:
-        return base64.b64decode(payload, validate=True)
-    except (binascii.Error, ValueError) as exc:
-        raise MediaError(f"could not decode the {part.get('type')} attachment: {exc}") from exc
+#: What a model with no such encoder cannot do.
+_CANNOT = {"image": "see", "audio": "hear", "video": "watch"}
 
 
 def count_media(messages: list[dict[str, Any]]) -> int:
@@ -60,19 +40,35 @@ def count_media(messages: list[dict[str, Any]]) -> int:
     )
 
 
+def _check_modality(model: Model, kind: str) -> None:
+    """Refuse an attachment the model has no encoder for.
+
+    Feeding audio to a model that cannot hear does not fail cleanly further down;
+    it produces a prompt with a placeholder nothing will ever fill, and an answer
+    invented out of nothing. Say no here, where we can say why.
+    """
+    if kind not in SUPPORTED_KINDS:
+        raise MediaError(f"{kind} attachments are not supported yet")
+    if kind not in model.modalities:
+        can = ", ".join(model.modalities) if model.modalities else "text only"
+        raise MediaError(f"{model.name} cannot {_CANNOT[kind]} — it is {can}")
+
+
 def prepare_media(
     model: Model, messages: list[dict[str, Any]], *, require_data: bool = True
-) -> tuple[list[dict[str, Any]], list[bytes]]:
+) -> tuple[list[dict[str, Any]], list[Media]]:
     """Split attachments out of the messages, and leave behind what the template
     should see in their place.
 
     The two backends genuinely want different things here, so this is not cosmetic:
 
-    * **llama.cpp** wants ``<__media__>`` where the image goes, and the bytes
-      passed separately as ``multimodal_data``.
+    * **llama.cpp** wants ``<__media__>`` where the attachment goes, and the bytes
+      passed separately as ``multimodal_data``; mtmd works out from the bytes
+      whether it is looking at a picture or a sound.
     * **transformers** wants the template's own placeholder (``[IMG]``,
-      ``<|image_pad|>``, …), which the processor then expands into the right number
-      of image tokens.
+      ``<|audio|>``, …) *and* the payloads split by kind, because ``images=`` and
+      ``audio=`` are different arguments to the processor. So the kind has to
+      survive the trip.
 
     Both go through this one function, and both the renderer and the chat endpoint
     call it — so the raw context the inspector shows is, byte for byte, the prompt
@@ -80,12 +76,12 @@ def prepare_media(
 
     Args:
         require_data: whether an attachment is mandatory. Generating needs the
-            pixels, so it is. *Rendering* does not: an image part with nothing
-            attached yet still shows where the image will sit, and the inspector
-            should not go blank just because you have not picked a file. The
-            placeholder is emitted either way; only the bytes differ.
+            bytes, so it is. *Rendering* does not: a part with nothing attached yet
+            still shows where the attachment will sit, and the inspector should not
+            go blank just because you have not picked a file. The placeholder is
+            emitted either way; only the bytes differ.
     """
-    media: list[bytes] = []
+    media: list[Media] = []
     prepared: list[dict[str, Any]] = []
 
     for message in messages:
@@ -100,8 +96,12 @@ def prepare_media(
                 parts.append(part)
                 continue
 
-            if require_data or part.get("url") or part.get("data"):
-                media.append(_decode(part))
+            kind = KIND_OF[part["type"]]
+            if require_data:
+                _check_modality(model, kind)
+                media.append(Media(kind=kind, data=decode_payload(part)))
+            elif part.get("url") or part.get("data"):
+                media.append(Media(kind=kind, data=decode_payload(part)))
 
             if model.format == "gguf":
                 parts.append({"type": "text", "text": MEDIA_MARKER})

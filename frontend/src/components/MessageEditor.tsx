@@ -179,6 +179,12 @@ export function MessageEditor({ message, index, count, onChange, onRemove, onMov
                             }}
                           />
                         )}
+                        {part.type === "audio" && (
+                          // Hear what you are about to feed the model. It is
+                          // downmixed and resampled on the way in, but this is the
+                          // file you picked.
+                          <audio src={part.url} controls style={{ height: 32, maxWidth: 240 }} />
+                        )}
                         <span className="faint mono" style={{ fontSize: 11 }}>
                           {attachmentSize(part.url)} attached
                         </span>
@@ -235,6 +241,12 @@ export function MessageEditor({ message, index, count, onChange, onRemove, onMov
                 onClick={() => onChange({ ...message, content: [...parts, { type: "image" }] })}
               >
                 + image
+              </button>
+              <button
+                className="tiny"
+                onClick={() => onChange({ ...message, content: [...parts, { type: "audio" }] })}
+              >
+                + audio
               </button>
               <span className="faint" style={{ fontSize: 11 }}>
                 Parts reach the template as-is

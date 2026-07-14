@@ -16,8 +16,9 @@ from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import __version__, paths
-from .chat import MediaError, count_media, prepare_media, render_for_model, tokenizer_info
+from .chat import count_media, prepare_media, render_for_model, tokenizer_info
 from .generation import GenerationError, Sampling, cuda_devices, manager
+from .media import MediaError
 from .registry import registry
 from .schemas import (
     ChatRequest,

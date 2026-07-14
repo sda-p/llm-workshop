@@ -33,10 +33,16 @@ dependencies = [
   # (with our own sandbox + tag-preserving passes), so depend on it directly.
   "jinja2>=3.1",
 
-  # --- multimodal (vision is core; audio/video are extras) ---
+  # --- multimodal ---
   "pillow>=10.0",
   "torchvision>=0.21",
   "timm>=1.0",
+  # Audio decoding is core, not an extra: a model that can hear is no use if the
+  # tool cannot read a WAV. Both are small C-backed wheels. soundfile reads
+  # wav/flac/ogg/mp3; soxr resamples to whatever rate the encoder was trained at,
+  # which is never the rate your file happens to be in.
+  "soundfile>=0.12",
+  "soxr>=0.5",
 
   # --- web backend ---
   "fastapi>=0.115",
@@ -48,7 +54,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-audio = ["soundfile>=0.12", "librosa>=0.10", "num2words>=0.5"]
+#: Only for processors that reach for them (some do their own text normalisation).
+#: Plain audio input needs nothing beyond the core deps.
+audio = ["librosa>=0.10", "num2words>=0.5"]
 video = ["av>=13.0"]
 quant = ["bitsandbytes>=0.45"]
 # playwright drives the *system* chromium (see scripts/), so no browser download.
