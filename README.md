@@ -3,7 +3,7 @@
 Tools for testing and validating local LLMs.
 
 - Load a model directory with either **llama.cpp** or **transformers**
-- Multimodal chat (image + audio) using the model's own Jinja chat template — or one you override by hand
+- Multimodal chat (image + audio + video) using the model's own Jinja chat template — or one you override by hand
 - Inspect the **raw context** the model actually sees, with format tags left un-filtered
 - Inspect **token IDs** for any turn
 - Export chats as ChatML
@@ -87,13 +87,24 @@ tick it and its body is replaced (on the AST, not by mangling source text) with 
 passthrough of its first argument. That's the model's intended use vs. an
 out-of-distribution stress test, one checkbox apart.
 
-### Attachments: images and audio
+### Attachments: images, audio and video
 
-Add an **image** or **audio** part to a message and attach a file. Audio is
-decoded, downmixed to mono and resampled to whatever rate the model's encoder was
-trained at (16 kHz, always, in practice) — hand an encoder a 48 kHz stereo MP3
-unchanged and it doesn't complain, it just hears your file at the wrong speed and
-describes *that*. WAV, FLAC, OGG and MP3 all read.
+Add an **image**, **audio** or **video** part to a message and attach a file. Audio
+and video get an inline player, so you can check what you're about to feed the
+model.
+
+Two things a processor will not do for you, and both fail *quietly*:
+
+- **Audio** is downmixed to mono and resampled to whatever rate the encoder was
+  trained at (16 kHz, always, in practice). Hand an encoder a 48 kHz stereo MP3
+  unchanged and it doesn't complain — it hears your file at the wrong speed and
+  describes *that*. WAV, FLAC, OGG and MP3 all read.
+- **Video** is decoded with the real frame timing attached. Given pre-sampled frames
+  and no metadata, transformers *guesses 24 fps* and builds the timestamps it shows
+  the model out of the guess — a 60 fps clip then reads as running at less than half
+  speed. It also samples a fixed number of frames (32, for Gemma) and **errors** on a
+  clip with fewer, so short clips are stretched rather than refused. Long ones are
+  strided: a 30-second clip is 900 frames of raw RGB and the model looks at 32.
 
 The two backends genuinely need different things, so the renderer produces
 different text for each — and shows you which:
@@ -113,15 +124,38 @@ Either way the placeholder is marked and the token count is flagged as an
 per image; 25 per second of audio), and those characters are never tokenized as
 text. Payloads never enter the prompt — only the placeholder does.
 
-Attaching audio to a model with no audio encoder is refused, with a reason. It
-would otherwise produce a placeholder nothing ever fills, and an answer invented
-out of nothing.
+Attaching audio to a model that cannot hear (or video to one that cannot watch) is
+refused, with a reason. It would otherwise produce a placeholder nothing ever fills,
+and an answer invented out of nothing.
 
 ## Loading: where a model goes, and in what precision
 
 Open **options** in the load bar to pick GPUs, dtype, and (for GGUF) context size
 and GPU layers. The device chips show what's *free* on each card right now, which
 is what actually decides whether a model fits.
+
+### Per-GPU memory limits, and why the default was broken
+
+`device_map="auto"` in accelerate means **balanced**: it spreads the *weights*
+evenly and knows nothing about the KV cache — which then has to live on the same
+cards. On unequal GPUs that is exactly wrong. Measured on a 3090 + 3060 with a 24 GB
+model:
+
+| | 3060 after load | max context |
+| --- | --- | --- |
+| `device_map="auto"` (balanced) | **0.2 GB free**, plus 8 module groups on *disk* | ~2k tokens |
+| `sequential` + a reserved share | **5.2 GB free**, nothing spilled | **8k tokens** |
+
+So the loader uses `device_map="sequential"`, which honours per-GPU budgets
+literally, and holds back a *share* of each card (not a fixed number of bytes —
+the KV cache a card needs is proportional to the layers it holds, so reserving the
+same fraction everywhere keeps the leftovers in proportion instead of starving the
+small card).
+
+The **limits** row in the load options overrides that per GPU: cap a card in GB and
+it will hold proportionally fewer layers. After loading, the bar reports free VRAM
+per card — that's the number the context has to live in, and the only honest way to
+tune a limit is to watch it move.
 
 ### Why placement is a performance bug, not a preference
 

@@ -56,6 +56,7 @@ export default function App() {
     generating: false,
     placement: null,
     placement_reason: null,
+    free_after_load: {},
   });
   const [loadBusy, setLoadBusy] = useState(false);
   const [devices, setDevices] = useState<Device[]>([]);

@@ -147,3 +147,23 @@ def write_hf_checkpoint(
 @pytest.fixture
 def models_dir(tmp_path: Path) -> Path:
     return tmp_path / "models"
+
+
+def mp4_bytes(frames: int = 10, fps: int = 10, size: int = 32) -> bytes:
+    """A real, tiny mp4 — so the decoder is exercised rather than mocked."""
+    import io
+
+    import av
+    import numpy as np
+
+    buffer = io.BytesIO()
+    with av.open(buffer, mode="w", format="mp4") as container:
+        stream = container.add_stream("libx264", rate=fps)
+        stream.width = stream.height = size
+        stream.pix_fmt = "yuv420p"
+        for i in range(frames):
+            # A ramp, so frames are distinguishable from one another.
+            picture = np.full((size, size, 3), (i * 255) // max(frames - 1, 1), dtype=np.uint8)
+            container.mux(stream.encode(av.VideoFrame.from_ndarray(picture, format="rgb24")))
+        container.mux(stream.encode())
+    return buffer.getvalue()

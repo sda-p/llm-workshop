@@ -158,16 +158,6 @@ class TestModalityChecks:
         with pytest.raises(MediaError, match="cannot see"):
             prepare_media(deaf_hf, image_message())
 
-    def test_video_is_refused_as_unsupported(self, models_dir):
-        write_hf_checkpoint(models_dir / "repo", config={"video_config": {}})
-        model = scan([models_dir])[0]
-
-        with pytest.raises(MediaError, match="not supported yet"):
-            prepare_media(
-                model,
-                [{"role": "user", "content": [{"type": "video", "url": DATA_URL}]}],
-            )
-
     def test_rendering_does_not_enforce_modality(self, deaf_hf):
         """While composing you can point an attachment at any model and see what the
         template does with it. Only *sending* needs an encoder."""
@@ -228,3 +218,67 @@ class TestDecodeAudio:
     def test_garbage_is_a_media_error(self):
         with pytest.raises(MediaError, match="could not decode the audio"):
             decode_audio(b"this is not a sound" + struct.pack("<I", 0), 16000)
+
+
+class TestDecodeVideo:
+    def test_decodes_frames(self):
+        from conftest import mp4_bytes
+
+        from llm_workshop.media import decode_video
+
+        clip = decode_video(mp4_bytes(frames=40, fps=10), frames_wanted=32)
+
+        assert clip.frames.ndim == 4  # (T, H, W, 3)
+        assert clip.frames.shape[-1] == 3
+        assert clip.frames.dtype == np.uint8
+        assert len(clip.frames) >= 32
+
+    def test_a_short_clip_is_stretched_not_refused(self):
+        """The processor samples a fixed number of frames and *errors* if the clip
+        has fewer — so a one-second clip at 24 fps would be rejected outright."""
+        from conftest import mp4_bytes
+
+        from llm_workshop.media import decode_video
+
+        clip = decode_video(mp4_bytes(frames=8, fps=8), frames_wanted=32)
+
+        assert len(clip.frames) == 32
+
+    def test_timing_describes_the_frames_we_hand_over(self):
+        """Given pre-sampled frames and no metadata the processor guesses 24 fps and
+        builds the timestamps it shows the model out of the guess. A 60 fps clip then
+        reads as running at less than half speed."""
+        from conftest import mp4_bytes
+
+        from llm_workshop.media import decode_video
+
+        clip = decode_video(mp4_bytes(frames=40, fps=20), frames_wanted=32)
+
+        assert clip.duration == pytest.approx(2.0, rel=0.2)  # 40 frames at 20 fps
+        # fps of the returned array, not of the source — striding changes it.
+        assert clip.fps == pytest.approx(len(clip.frames) / clip.duration, rel=0.05)
+
+    def test_garbage_is_a_media_error(self):
+        from llm_workshop.media import decode_video
+
+        with pytest.raises(MediaError, match="could not decode the video"):
+            decode_video(b"this is not an mp4", 32)
+
+
+def test_video_reaches_the_runtime_as_video(models_dir):
+    write_hf_checkpoint(models_dir / "repo", config={"video_config": {}})
+    model = scan([models_dir])[0]
+    from conftest import mp4_bytes
+
+    url = "data:video/mp4;base64," + base64.b64encode(mp4_bytes()).decode()
+    _, media = prepare_media(model, [{"role": "user", "content": [{"type": "video", "url": url}]}])
+
+    assert [m.kind for m in media] == ["video"]
+
+
+def test_a_model_that_cannot_watch_refuses_video(seeing_hf):
+    from conftest import mp4_bytes
+
+    url = "data:video/mp4;base64," + base64.b64encode(mp4_bytes()).decode()
+    with pytest.raises(MediaError, match="cannot watch"):
+        prepare_media(seeing_hf, [{"role": "user", "content": [{"type": "video", "url": url}]}])

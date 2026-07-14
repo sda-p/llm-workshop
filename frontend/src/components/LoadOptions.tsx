@@ -74,6 +74,46 @@ export function LoadOptions({ model, devices, options, onChange, disabled }: Pro
         </div>
       </div>
 
+      {/* Per-GPU weight caps. accelerate balances weights and knows nothing about
+          the KV cache, which then has to live on the same cards — so capping a card
+          is how you buy back context on it. Blank means "a sensible share". */}
+      {devices.length > 0 && (selected === null || selected.length > 0) && (
+        <div className="load-row">
+          <span className="load-label">limits</span>
+          {(selected ?? devices.map((d) => d.index)).map((index) => {
+            const device = devices.find((d) => d.index === index);
+            if (!device) return null;
+            const bytes = options.memory_limits?.[index];
+            return (
+              <label key={index} className="row" style={{ gap: 4, fontSize: 11 }}>
+                <span className="mono faint">cuda:{index}</span>
+                <input
+                  type="number"
+                  min={1}
+                  step={1}
+                  placeholder="auto"
+                  disabled={disabled}
+                  value={bytes ? +(bytes / 1e9).toFixed(1) : ""}
+                  onChange={(e) => {
+                    const next = { ...(options.memory_limits ?? {}) };
+                    const gb = Number(e.target.value);
+                    if (!gb) delete next[index];
+                    else next[index] = Math.round(gb * 1e9);
+                    onChange({
+                      ...options,
+                      memory_limits: Object.keys(next).length ? next : null,
+                    });
+                  }}
+                  style={{ width: 62, padding: "2px 6px", fontSize: 12 }}
+                  title="Max VRAM this card may spend on weights (GB). Blank = a sensible share."
+                />
+                <span className="faint">GB</span>
+              </label>
+            );
+          })}
+        </div>
+      )}
+
       {model.backend === "transformers" ? (
         <div className="load-row">
           <span className="load-label">dtype</span>

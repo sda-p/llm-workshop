@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { Device, LoadOptions as Options, ModelDetail, RuntimeStatus } from "../lib/api";
+import { formatBytes, type Device, type LoadOptions as Options, type ModelDetail, type RuntimeStatus } from "../lib/api";
 import { LoadOptions } from "./LoadOptions";
 
 interface Props {
@@ -69,6 +69,16 @@ export function RuntimeBar({
         {state === "ready" && runtime.placement && (
           <span className="mono faint" style={{ fontSize: 11 }} title={runtime.placement_reason ?? ""}>
             {runtime.placement}
+          </span>
+        )}
+
+        {/* What is left after the weights — this is what the context has to live in,
+            and the only honest way to tune a limit is to watch it move. */}
+        {state === "ready" && Object.keys(runtime.free_after_load).length > 0 && (
+          <span className="mono faint" style={{ fontSize: 11 }}>
+            {Object.entries(runtime.free_after_load)
+              .map(([index, free]) => `cuda:${index} ${formatBytes(free)} free`)
+              .join(" · ")}
           </span>
         )}
 

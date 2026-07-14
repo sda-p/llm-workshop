@@ -49,6 +49,7 @@ def _check_modality(model: Model, kind: str) -> None:
     """
     if kind not in SUPPORTED_KINDS:
         raise MediaError(f"{kind} attachments are not supported yet")
+
     if kind not in model.modalities:
         can = ", ".join(model.modalities) if model.modalities else "text only"
         raise MediaError(f"{model.name} cannot {_CANNOT[kind]} — it is {can}")

@@ -233,6 +233,7 @@ def _status() -> RuntimeStatusResponse:
         generating=status.generating,
         placement=status.placement,
         placement_reason=status.placement_reason,
+        free_after_load=status.free_after_load,
     )
 
 
@@ -272,6 +273,7 @@ def load_model(model_id: str, request: LoadRequest | None = None) -> RuntimeStat
             ctx_size=options.ctx_size,
             devices=options.devices,
             dtype=options.dtype,
+            memory_limits=options.memory_limits,
         )
     except GenerationError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

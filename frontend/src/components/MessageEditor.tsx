@@ -185,6 +185,14 @@ export function MessageEditor({ message, index, count, onChange, onRemove, onMov
                           // file you picked.
                           <audio src={part.url} controls style={{ height: 32, maxWidth: 240 }} />
                         )}
+                        {part.type === "video" && (
+                          <video
+                            src={part.url}
+                            controls
+                            muted
+                            style={{ height: 72, maxWidth: 160, borderRadius: 4 }}
+                          />
+                        )}
                         <span className="faint mono" style={{ fontSize: 11 }}>
                           {attachmentSize(part.url)} attached
                         </span>
@@ -247,6 +255,12 @@ export function MessageEditor({ message, index, count, onChange, onRemove, onMov
                 onClick={() => onChange({ ...message, content: [...parts, { type: "audio" }] })}
               >
                 + audio
+              </button>
+              <button
+                className="tiny"
+                onClick={() => onChange({ ...message, content: [...parts, { type: "video" }] })}
+              >
+                + video
               </button>
               <span className="faint" style={{ fontSize: 11 }}>
                 Parts reach the template as-is

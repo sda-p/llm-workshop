@@ -196,13 +196,76 @@ def test_cancel_reaches_the_runtime(manager, models):
 
 def test_load_options_reach_the_runtime(manager, models):
     a, _ = models
-    manager.load(a, n_gpu_layers=12, ctx_size=2048, devices=[1])
+    manager.load(a, n_gpu_layers=12, ctx_size=2048, devices=[1], memory_limits={1: 8_000_000_000})
 
     assert manager._slot.runtime.kwargs == {
         "n_gpu_layers": 12,
         "ctx_size": 2048,
         "devices": [1],
+        "memory_limits": {1: 8_000_000_000},
     }
+
+
+class TestWeightBudgets:
+    """How much of each GPU the *weights* may have.
+
+    accelerate balances weights and knows nothing about the KV cache, which then has
+    to live on the same cards. Left alone it fills the smallest GPU to the brim —
+    measured: a 12 GB card left with 0.2 GB free, which is a few hundred tokens of
+    context and no more.
+    """
+
+    def _devices(self, monkeypatch, *free_gb):
+        from llm_workshop.generation import Device
+
+        devices = [
+            Device(index=i, name=f"GPU{i}", total_bytes=int(gb * 1e9), free_bytes=int(gb * 1e9))
+            for i, gb in enumerate(free_gb)
+        ]
+        monkeypatch.setattr("llm_workshop.generation.cuda_devices", lambda: devices)
+
+    def test_a_share_of_each_card_is_held_back_by_default(self, monkeypatch):
+        """A fraction, not a fixed number of bytes: the KV cache a card needs is
+        proportional to the layers it holds, so reserving the same share everywhere
+        keeps the leftovers in proportion instead of starving the small card."""
+        from llm_workshop.generation import weight_budgets
+
+        self._devices(monkeypatch, 24, 12)
+        budgets = weight_budgets([0, 1], None)
+
+        assert budgets[0] == pytest.approx(int(24e9) * 0.75, rel=0.01)
+        assert budgets[1] == pytest.approx(int(12e9) * 0.75, rel=0.01)
+
+    def test_an_explicit_cap_is_taken_at_face_value(self, monkeypatch):
+        """You set it, you meant it — including a tight one you want to measure."""
+        from llm_workshop.generation import weight_budgets
+
+        self._devices(monkeypatch, 24, 12)
+
+        budgets = weight_budgets([0, 1], {1: 8_000_000_000})
+
+        assert budgets[1] == 8_000_000_000
+        # the uncapped device keeps its default share
+        assert budgets[0] == pytest.approx(int(24e9) * 0.75, rel=0.01)
+
+    def test_a_cap_cannot_exceed_what_is_free(self, monkeypatch):
+        from llm_workshop.generation import weight_budgets
+
+        self._devices(monkeypatch, 24, 12)
+
+        assert weight_budgets([1], {1: 99_000_000_000})[1] == int(12e9)
+
+    def test_a_cap_shrinks_the_card_when_planning(self, monkeypatch, models):
+        """A capped 24 GB card is not a 24 GB card. If the model no longer fits on
+        one, it has to spread."""
+        from llm_workshop.generation import plan_devices
+
+        self._devices(monkeypatch, 24, 12)
+        a, _ = models
+        object.__setattr__(a, "size_bytes", int(10e9))  # would fit on cuda:0 uncapped
+
+        assert plan_devices(a)[0] == [0]
+        assert plan_devices(a, limits={0: 4_000_000_000})[0] == [0, 1]
 
 
 def test_placement_is_reported(manager, models):

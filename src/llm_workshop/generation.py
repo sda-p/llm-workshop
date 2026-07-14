@@ -33,7 +33,7 @@ import httpx
 
 from . import paths
 from .discovery import Model
-from .media import MEDIA_MARKER, Media, decode_audio, load_image
+from .media import MEDIA_MARKER, Media, decode_audio, decode_video, load_image
 
 log = logging.getLogger(__name__)
 
@@ -74,6 +74,9 @@ class RuntimeStatus:
     placement: str | None = None
     #: Why they landed there — the interesting half when it was our choice.
     placement_reason: str | None = None
+    #: Free VRAM per GPU once the weights are in. What is left here is what the
+    #: context has to live in.
+    free_after_load: dict[int, int] = field(default_factory=dict)
 
 
 class GenerationError(RuntimeError):
@@ -144,6 +147,23 @@ _BYTES_PER_PARAM = {"float32": 4, "float16": 2, "bfloat16": 2}
 _OVERHEAD_BYTES = 2_000_000_000
 _OVERHEAD_FACTOR = 1.05
 
+#: Share of each GPU held back from the weights, so the context has somewhere to go.
+#:
+#: accelerate balances *weights* and knows nothing about the KV cache -- which then
+#: has to live on whichever card holds the layer. Left alone it fills the smallest
+#: GPU to the brim: measured on a 3090 + 3060, the 3060 came back with 0.2 GB free,
+#: which is a few hundred tokens of context and no more.
+#:
+#: A *fraction* rather than a fixed number of bytes, because the KV cache a card
+#: needs is proportional to the layers it holds, which is proportional to how much
+#: of it we filled. Reserving the same share everywhere keeps the leftovers in
+#: proportion too, instead of starving the small card.
+_RESERVE_FRACTION = 0.25
+_RESERVE_FLOOR = 1_000_000_000
+
+#: How the two backends spell a per-GPU cap.
+MemoryLimits = dict[int, int]
+
 
 def estimated_vram(model: Model, dtype: str = "auto") -> int:
     """Roughly what this model will need resident."""
@@ -155,8 +175,37 @@ def estimated_vram(model: Model, dtype: str = "auto") -> int:
     return int(weights * _OVERHEAD_FACTOR) + _OVERHEAD_BYTES
 
 
+def capacity(device: Device, limits: MemoryLimits | None) -> int:
+    """How much of a GPU we are willing to use."""
+    limit = (limits or {}).get(device.index)
+    return min(device.free_bytes, limit) if limit else device.free_bytes
+
+
+def weight_budgets(devices: list[int], limits: MemoryLimits | None) -> MemoryLimits:
+    """What each GPU may spend on *weights*.
+
+    An explicit cap is taken at face value -- you set it, you meant it, including a
+    tight one you want to measure. Otherwise hold back a share of the card so the
+    context has somewhere to live.
+    """
+    free = {d.index: d.free_bytes for d in cuda_devices()}
+    budgets: MemoryLimits = {}
+    for index in devices:
+        available = free.get(index, 0)
+        explicit = (limits or {}).get(index)
+        if explicit:
+            budgets[index] = min(explicit, available)
+        else:
+            reserve = max(_RESERVE_FLOOR, int(available * _RESERVE_FRACTION))
+            budgets[index] = max(available - reserve, 0)
+    return budgets
+
+
 def plan_devices(
-    model: Model, dtype: str = "auto", requested: list[int] | None = None
+    model: Model,
+    dtype: str = "auto",
+    requested: list[int] | None = None,
+    limits: MemoryLimits | None = None,
 ) -> tuple[list[int], str]:
     """Decide which GPUs to put a model on.
 
@@ -175,8 +224,10 @@ def plan_devices(
         return [], "no CUDA devices — running on CPU"
 
     needed = estimated_vram(model, dtype)
-    for device in sorted(devices, key=lambda d: -d.free_bytes):
-        if device.free_bytes >= needed:
+    # A cap makes a card smaller, so it has to count when deciding whether the model
+    # fits on one.
+    for device in sorted(devices, key=lambda d: -capacity(d, limits)):
+        if capacity(device, limits) >= needed:
             return [device.index], f"fits on cuda:{device.index} — no cross-GPU transfers"
 
     return (
@@ -239,6 +290,7 @@ class LlamaServerRuntime(Runtime):
         n_gpu_layers: int = 999,
         ctx_size: int = 8192,
         devices: list[int] | None = None,
+        memory_limits: MemoryLimits | None = None,
     ) -> None:
         super().__init__(model)
         self.devices = devices if devices is not None else []
@@ -275,6 +327,17 @@ class LlamaServerRuntime(Runtime):
         if model.projector:
             # Without this the model is text-only, however many images you send.
             command += ["--mmproj", str(model.projector.path)]
+
+        # llama.cpp's lever is --tensor-split: proportions of the *layers*, in the
+        # order of the visible devices. Turn the per-GPU budgets into that ratio, so
+        # a card you capped ends up holding proportionally fewer layers (and keeps
+        # the rest of its VRAM for the KV cache).
+        if len(self.devices) > 1:
+            budgets = weight_budgets(self.devices, memory_limits)
+            total = sum(budgets.values())
+            if total > 0:
+                split = ",".join(f"{budgets[d] / total:.4f}" for d in self.devices)
+                command += ["--tensor-split", split]
 
         # llama.cpp randomises its media marker per process (`<__media_XXXX__>`)
         # so that text arriving from an untrusted user cannot forge an image slot.
@@ -421,7 +484,12 @@ class TransformersRuntime(Runtime):
     """A model in-process, streamed with TextIteratorStreamer."""
 
     def __init__(
-        self, model: Model, *, devices: list[int] | None = None, dtype: str = "auto"
+        self,
+        model: Model,
+        *,
+        devices: list[int] | None = None,
+        dtype: str = "auto",
+        memory_limits: MemoryLimits | None = None,
     ) -> None:
         super().__init__(model)
         import torch
@@ -444,14 +512,24 @@ class TransformersRuntime(Runtime):
         self.placement = describe_placement(devices)
 
         max_memory: dict[int | str, int] | None = None
+        limited = {i: v for i, v in (memory_limits or {}).items() if v}
+
         if not devices:
             device_map: object = {"": "cpu"}
-        elif len(devices) == 1:
+        elif len(devices) == 1 and devices[0] not in limited:
             device_map = {"": devices[0]}
         else:
-            device_map = "auto"
-            free = {d.index: d.free_bytes for d in cuda_devices()}
-            max_memory = {index: free.get(index, 0) for index in devices}
+            # "sequential", not "auto". In accelerate, "auto" means *balanced*: it
+            # recomputes the per-GPU budgets to spread the weights evenly and treats
+            # whatever you passed as advice. On unequal cards that is exactly wrong
+            # -- it fills the small GPU to the brim (measured: 0.2 GB left on a
+            # 12 GB card) while leaving the big one half empty, and then offloads the
+            # remainder to *disk*. "sequential" honours max_memory literally: fill
+            # each card up to its budget, in order.
+            device_map = "sequential"
+            max_memory = dict(weight_budgets(devices, memory_limits))
+
+        self.weight_budgets = dict(max_memory) if max_memory else {}
 
         config = AutoConfig.from_pretrained(path)
         self.is_multimodal = bool(model.modalities) or hasattr(config, "vision_config")
@@ -477,6 +555,11 @@ class TransformersRuntime(Runtime):
         extractor = getattr(self.processor, "feature_extractor", None)
         self.audio_sample_rate = int(getattr(extractor, "sampling_rate", 16000) or 16000)
 
+        # Likewise the frame count: the video processor samples a fixed number and
+        # refuses a clip that has fewer, so we have to know what it wants.
+        video_processor = getattr(self.processor, "video_processor", None)
+        self.video_frames = int(getattr(video_processor, "num_frames", 32) or 32)
+
         log.info(
             "loading %s with %s (dtype=%s, %s)",
             model.name,
@@ -495,13 +578,14 @@ class TransformersRuntime(Runtime):
         # runs ~20x slower. That is worth saying out loud rather than leaving the
         # user to wonder why a 9B model crawls.
         assignment = getattr(self.net, "hf_device_map", None) or {}
-        offloaded = sum(1 for device in assignment.values() if str(device) in ("cpu", "disk"))
+        spilled = [str(d) for d in assignment.values() if str(d) in ("cpu", "disk")]
         self.warning: str | None = None
-        if offloaded and devices:
+        if spilled and devices:
+            where = " and ".join(sorted(set(spilled)))
             self.warning = (
-                f"{offloaded} of {len(assignment)} module groups did not fit in VRAM and were "
-                f"offloaded to CPU — generation will be slow. Free some VRAM, pick more GPUs, "
-                f"or load a quantized GGUF instead."
+                f"{len(spilled)} of {len(assignment)} module groups did not fit in VRAM and were "
+                f"offloaded to {where} — generation will be slow. Raise a device's memory limit, "
+                f"pick more GPUs, or load a quantized GGUF instead."
             )
             log.warning("%s: %s", model.name, self.warning)
 
@@ -534,6 +618,21 @@ class TransformersRuntime(Runtime):
             ]
             if sounds:
                 attachments["audio"] = sounds
+
+            clips = [decode_video(m.data, self.video_frames) for m in media if m.kind == "video"]
+            if clips:
+                attachments["videos"] = [clip.frames for clip in clips]
+                # Without this the processor guesses 24 fps and builds the frame
+                # timestamps it shows the model out of the guess -- a 60 fps clip
+                # then reads as running at less than half speed.
+                attachments["video_metadata"] = [
+                    {
+                        "fps": clip.fps,
+                        "duration": clip.duration,
+                        "total_num_frames": len(clip.frames),
+                    }
+                    for clip in clips
+                ]
 
             # The processor expands each placeholder the template emitted into
             # however many tokens this model spends per image or per second of
@@ -736,6 +835,7 @@ class RuntimeManager:
                 generating=self._generating.locked(),
                 placement=status.placement,
                 placement_reason=status.placement_reason,
+                free_after_load=status.free_after_load,
             )
 
     def load(
@@ -746,6 +846,7 @@ class RuntimeManager:
         ctx_size: int = 8192,
         devices: list[int] | None = None,
         dtype: str = "auto",
+        memory_limits: MemoryLimits | None = None,
     ) -> RuntimeStatus:
         """Load a model, replacing whatever was resident. Blocking."""
         with self._lock:
@@ -759,16 +860,22 @@ class RuntimeManager:
                 backend=model.backend,
             )
 
-        chosen, reason = plan_devices(model, dtype, devices)
+        chosen, reason = plan_devices(model, dtype, devices, memory_limits)
         log.info("%s -> %s (%s)", model.name, describe_placement(chosen), reason)
 
         try:
             runtime: Runtime = (
                 LlamaServerRuntime(
-                    model, n_gpu_layers=n_gpu_layers, ctx_size=ctx_size, devices=chosen
+                    model,
+                    n_gpu_layers=n_gpu_layers,
+                    ctx_size=ctx_size,
+                    devices=chosen,
+                    memory_limits=memory_limits,
                 )
                 if model.format == "gguf"
-                else TransformersRuntime(model, devices=chosen, dtype=dtype)
+                else TransformersRuntime(
+                    model, devices=chosen, dtype=dtype, memory_limits=memory_limits
+                )
             )
         except Exception as exc:  # noqa: BLE001 — surfaced to the client
             log.exception("failed to load %s", model.name)
@@ -794,6 +901,10 @@ class RuntimeManager:
                 detail=getattr(runtime, "warning", None),
                 placement=getattr(runtime, "placement", None),
                 placement_reason=reason,
+                # What is left on each card *after* the weights. This is the number
+                # that decides how much context you get, and the only honest way to
+                # tune a cap is to watch it move.
+                free_after_load={d.index: d.free_bytes for d in cuda_devices()},
             )
         return self.status()
 

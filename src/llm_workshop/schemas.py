@@ -266,6 +266,14 @@ class LoadRequest(BaseModel):
     #: NaN in float16 (in the vision tower first, so text-only generation looks
     #: fine). transformers only; a GGUF's dtype is baked in.
     dtype: Literal["auto", "bfloat16", "float16", "float32"] = "auto"
+    #: Cap how much VRAM each GPU may spend on *weights*, in bytes.
+    #:
+    #: accelerate balances weights across GPUs and knows nothing about the KV cache,
+    #: which then has to live on the same cards — so it happily fills a small GPU to
+    #: the brim and leaves you a few hundred tokens of context. Capping the small
+    #: card pushes layers onto the big one and keeps the rest for the context.
+    #: An unset device gets its free VRAM minus a default headroom.
+    memory_limits: dict[int, int] | None = None
     #: llama.cpp: layers to put on the GPU. The default offloads everything it can.
     n_gpu_layers: int = 999
     ctx_size: int = Field(8192, ge=256)
@@ -282,6 +290,9 @@ class RuntimeStatusResponse(BaseModel):
     #: Where the weights actually landed, e.g. "cuda:0" — not where we asked.
     placement: str | None = None
     placement_reason: str | None = None
+    #: Free VRAM per GPU once the weights are in. This is the number that decides
+    #: how much context you get, so it is the one to watch when tuning a cap.
+    free_after_load: dict[int, int] = Field(default_factory=dict)
 
 
 class ChatRequest(RenderRequest):
