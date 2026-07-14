@@ -17,10 +17,12 @@ from fastapi.staticfiles import StaticFiles
 
 from . import __version__, paths
 from .chat import MediaError, count_media, prepare_media, render_for_model, tokenizer_info
-from .generation import GenerationError, Sampling, manager
+from .generation import GenerationError, Sampling, cuda_devices, manager
 from .registry import registry
 from .schemas import (
     ChatRequest,
+    Device,
+    DeviceList,
     Health,
     LoadRequest,
     ModelDetail,
@@ -228,6 +230,28 @@ def _status() -> RuntimeStatusResponse:
         backend=status.backend,
         detail=status.detail,
         generating=status.generating,
+        placement=status.placement,
+        placement_reason=status.placement_reason,
+    )
+
+
+@api.get("/devices", response_model=DeviceList)
+def list_devices() -> DeviceList:
+    """The GPUs, with what is free on them right now.
+
+    Free, not total: what matters when deciding where a model will fit is what is
+    left after everything else on the box has taken its share.
+    """
+    return DeviceList(
+        devices=[
+            Device(
+                index=d.index,
+                name=d.name,
+                total_bytes=d.total_bytes,
+                free_bytes=d.free_bytes,
+            )
+            for d in cuda_devices()
+        ]
     )
 
 
@@ -245,7 +269,7 @@ def load_model(model_id: str, request: LoadRequest | None = None) -> RuntimeStat
             model,
             n_gpu_layers=options.n_gpu_layers,
             ctx_size=options.ctx_size,
-            device_map=options.device_map,
+            devices=options.devices,
             dtype=options.dtype,
         )
     except GenerationError as exc:

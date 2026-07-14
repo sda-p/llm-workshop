@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ApiError,
+  DEFAULT_LOAD,
   DEFAULT_SAMPLING,
   api,
+  type Device,
+  type LoadOptions,
   type Message,
   type ModelDetail,
   type ModelSummary,
@@ -51,9 +54,12 @@ export default function App() {
     backend: null,
     detail: null,
     generating: false,
+    placement: null,
+    placement_reason: null,
   });
   const [loadBusy, setLoadBusy] = useState(false);
-  const [dtype, setDtype] = useState("auto");
+  const [devices, setDevices] = useState<Device[]>([]);
+  const [loadOptions, setLoadOptions] = useState<LoadOptions>(DEFAULT_LOAD);
   const [sampling, setSampling] = useState<Sampling>(DEFAULT_SAMPLING);
   const [generating, setGenerating] = useState(false);
   const [stats, setStats] = useState<string | null>(null);
@@ -160,6 +166,7 @@ export default function App() {
 
   useEffect(() => {
     void api.runtime().then(setRuntime).catch(() => {});
+    void api.devices().then((body) => setDevices(body.devices)).catch(() => {});
   }, []);
 
   async function loadModel() {
@@ -167,9 +174,15 @@ export default function App() {
     setLoadBusy(true);
     notify(`Loading ${model.name}…`);
     try {
-      const status = await api.load(model.id, { dtype });
+      const status = await api.load(model.id, loadOptions);
       setRuntime(status);
-      notify(status.state === "ready" ? `${model.name} is ready` : `Load failed`);
+      notify(
+        status.state === "ready"
+          ? `${model.name} ready on ${status.placement}`
+          : (status.detail ?? "Load failed"),
+      );
+      // Free VRAM has moved; the picker should say so.
+      void api.devices().then((body) => setDevices(body.devices)).catch(() => {});
     } catch (error) {
       notify((error as Error).message);
     } finally {
@@ -182,6 +195,7 @@ export default function App() {
     try {
       setRuntime(await api.unload());
       notify("Unloaded — VRAM released");
+      void api.devices().then((body) => setDevices(body.devices)).catch(() => {});
     } finally {
       setLoadBusy(false);
     }
@@ -282,10 +296,11 @@ export default function App() {
           model={model}
           runtime={runtime}
           busy={loadBusy}
+          devices={devices}
+          options={loadOptions}
+          onOptions={setLoadOptions}
           onLoad={() => void loadModel()}
           onUnload={() => void unloadModel()}
-          dtype={dtype}
-          onDtype={setDtype}
         />
         <Conversation
           messages={messages}

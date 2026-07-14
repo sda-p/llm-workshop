@@ -16,6 +16,7 @@ from llm_workshop.generation import (
     RuntimeManager,
     RuntimeState,
     Sampling,
+    describe_placement,
 )
 
 
@@ -28,6 +29,9 @@ class FakeRuntime:
         self.closed = False
         self.cancelled = False
         self.warning = kwargs.pop("warning", None)
+        # Both real runtimes report where the weights landed; so must the fake, or
+        # the manager's reporting goes untested.
+        self.placement = describe_placement(kwargs.get("devices") or [])
 
     def generate(self, prompt, media, sampling):
         yield {"type": "token", "text": prompt[:4]}
@@ -192,9 +196,109 @@ def test_cancel_reaches_the_runtime(manager, models):
 
 def test_load_options_reach_the_runtime(manager, models):
     a, _ = models
-    manager.load(a, n_gpu_layers=12, ctx_size=2048)
+    manager.load(a, n_gpu_layers=12, ctx_size=2048, devices=[1])
 
-    assert manager._slot.runtime.kwargs == {"n_gpu_layers": 12, "ctx_size": 2048}
+    assert manager._slot.runtime.kwargs == {
+        "n_gpu_layers": 12,
+        "ctx_size": 2048,
+        "devices": [1],
+    }
+
+
+def test_placement_is_reported(manager, models):
+    a, _ = models
+    status = manager.load(a, devices=[0])
+
+    assert status.placement == "cuda:0"
+    assert status.placement_reason == "as requested"
+
+
+class TestPlanDevices:
+    """Which GPUs a model lands on.
+
+    Both backends spread across every GPU they can see by default. For a model that
+    fits on one card that is strictly a loss — every forward pass then pays PCIe
+    for the privilege — and it is the friction that motivated all of this.
+    """
+
+    def _devices(self, monkeypatch, *free_gb):
+        from llm_workshop.generation import Device
+
+        devices = [
+            Device(index=i, name=f"GPU{i}", total_bytes=int(gb * 1e9), free_bytes=int(gb * 1e9))
+            for i, gb in enumerate(free_gb)
+        ]
+        monkeypatch.setattr("llm_workshop.generation.cuda_devices", lambda: devices)
+
+    def test_a_model_that_fits_on_one_gpu_goes_on_one_gpu(self, monkeypatch, models):
+        from llm_workshop.generation import plan_devices
+
+        self._devices(monkeypatch, 24, 12)
+        a, _ = models
+        object.__setattr__(a, "size_bytes", int(8e9))
+
+        chosen, reason = plan_devices(a)
+
+        assert chosen == [0]
+        assert "no cross-GPU transfers" in reason
+
+    def test_the_roomiest_card_wins(self, monkeypatch, models):
+        from llm_workshop.generation import plan_devices
+
+        self._devices(monkeypatch, 12, 24)  # the big one is second
+        a, _ = models
+        object.__setattr__(a, "size_bytes", int(15e9))
+
+        assert plan_devices(a)[0] == [1]
+
+    def test_a_model_too_big_for_one_card_is_spread(self, monkeypatch, models):
+        from llm_workshop.generation import plan_devices
+
+        self._devices(monkeypatch, 24, 12)
+        a, _ = models
+        object.__setattr__(a, "size_bytes", int(30e9))
+
+        chosen, reason = plan_devices(a)
+
+        assert chosen == [0, 1]
+        assert "spreading" in reason
+
+    def test_an_explicit_request_always_wins(self, monkeypatch, models):
+        """Including a deliberately bad one: setting up the slow case on purpose is
+        a thing you might well want to measure."""
+        from llm_workshop.generation import plan_devices
+
+        self._devices(monkeypatch, 24, 12)
+        a, _ = models
+        object.__setattr__(a, "size_bytes", int(4e9))  # would fit on one
+
+        assert plan_devices(a, requested=[0, 1]) == ([0, 1], "as requested")
+        assert plan_devices(a, requested=[]) == ([], "as requested")
+
+    def test_no_gpus_means_cpu(self, monkeypatch, models):
+        from llm_workshop.generation import plan_devices
+
+        self._devices(monkeypatch)
+        a, _ = models
+
+        chosen, reason = plan_devices(a)
+
+        assert chosen == []
+        assert "CPU" in reason
+
+    def test_dtype_changes_the_estimate_for_a_checkpoint(self, models_dir):
+        """float32 doubles a bf16 checkpoint's footprint, and that can be the
+        difference between one card and two."""
+        from conftest import write_hf_checkpoint
+
+        from llm_workshop.discovery import scan
+        from llm_workshop.generation import estimated_vram
+
+        write_hf_checkpoint(models_dir / "repo")
+        model = scan([models_dir])[0]
+        object.__setattr__(model, "parameters", int(8e9))
+
+        assert estimated_vram(model, "float32") > estimated_vram(model, "bfloat16")
 
 
 class TestFiniteLogits:

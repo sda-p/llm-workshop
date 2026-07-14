@@ -105,23 +105,55 @@ Either way the placeholder is marked **purple**, and the token count is flagged 
 an *understatement*: those characters are never tokenized as text, so counting them
 would be a lie. Image bytes never enter the prompt — only the placeholder does.
 
-### Generation notes
+## Loading: where a model goes, and in what precision
+
+Open **options** in the load bar to pick GPUs, dtype, and (for GGUF) context size
+and GPU layers. The device chips show what's *free* on each card right now, which
+is what actually decides whether a model fits.
+
+### Why placement is a performance bug, not a preference
+
+Both backends spread a model across every GPU they can see by default. For a model
+that fits on one card that is strictly a loss — every forward pass then pays PCIe
+for the privilege. Measured on a 3090 + 3060:
+
+| | across both GPUs | on one GPU |
+| --- | --- | --- |
+| Apriel-1.6 15B Q4_K_M (llama.cpp, 8.8 GB) | 53.1 tok/s | **74.9 tok/s** |
+| Falcon-H1R (transformers, 15.2 GB) | 6.6 tok/s | **10.3 tok/s** |
+
+So `devices: auto` (the default) puts a model on **one** card when one card will
+do, and only spreads when it genuinely must — a 24 GB Gemma still lands on both.
+The runtime reports where the weights ended up and why. An explicit selection is
+always honoured, including a deliberately bad one: setting up the slow case on
+purpose is a thing you might well want to measure.
+
+Under the hood these are different levers. llama.cpp layer-splits across whatever
+it can see, so it gets `CUDA_VISIBLE_DEVICES`; transformers needs
+`device_map={"": index}` — "auto" with a hint won't do it.
+
+### The dtype trap
+
+**A checkpoint's declared dtype is not always one it survives.** Gemma ships
+`"dtype": "float16"` and is trained in bfloat16; in float16 it overflows to NaN —
+in the *vision tower first*, so text-only generation looks perfectly healthy and
+only images break. Pick `bfloat16` in the load options.
+
+If logits do go non-finite we refuse *before* sampling rather than after:
+`torch.multinomial` answers NaN with a device-side assert, which doesn't raise so
+much as poison the CUDA context for the rest of the process — including the call
+that would have freed the VRAM.
+
+### Other generation notes
 
 - A GGUF model runs under `llama-server` with `--no-jinja`. We never use its chat
   endpoints (we template ourselves and POST a raw prompt to `/completion`), and
   leaving jinja on only creates a way to fail: llama.cpp compiles the model's
   template at startup and **refuses to boot** if its parser chokes. Apriel-1.6 is
   exactly such a model, and it runs fine here.
-- A transformers model loads with `device_map="auto"`, which will quietly spill
-  layers to CPU rather than fail — and then run ~20x slower. When that happens the
-  runtime says so instead of leaving you to wonder.
-- **A checkpoint's declared dtype is not always one it survives.** Gemma ships
-  `"dtype": "float16"` and is trained in bfloat16; in float16 it overflows to NaN —
-  in the *vision tower first*, so text-only generation looks perfectly healthy and
-  only images break. Pick `bfloat16` in the load bar. If logits do go non-finite we
-  refuse before sampling rather than after: `torch.multinomial` answers NaN with a
-  device-side assert, which doesn't raise so much as poison the CUDA context for
-  the rest of the process — including the call that would have freed the VRAM.
+- When weights still don't fit, accelerate quietly spills layers to CPU rather than
+  failing — and then runs ~20x slower. The runtime says so instead of leaving you
+  to wonder.
 - Unloading actually returns the VRAM, and a llama-server child is killed if the
   backend dies (`PR_SET_PDEATHSIG`), so a crash can't strand your GPU.
 
@@ -255,7 +287,8 @@ with two BOS tokens.
 | `GET /api/models/{id}/tokenizer` | special tokens, and the full control-token set |
 | `POST /api/models/{id}/render` | conversation → raw prompt, tag spans, optional tokens |
 | `POST /api/models/{id}/tokenize` | arbitrary text → token ids, pieces, offsets |
-| `POST /api/models/{id}/load` | make a model resident (evicts the previous one) |
+| `GET /api/devices` | the GPUs, and what is free on them right now |
+| `POST /api/models/{id}/load` | make a model resident (devices, dtype, ctx; evicts the previous one) |
 | `POST /api/models/{id}/chat` | generate, streaming tokens over SSE |
 | `GET /api/runtime` | what's loaded, and whether it's generating |
 | `POST /api/runtime/unload` · `/runtime/stop` | free the VRAM · cut a generation short |

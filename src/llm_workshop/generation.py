@@ -70,6 +70,10 @@ class RuntimeStatus:
     backend: str | None = None
     detail: str | None = None
     generating: bool = False
+    #: Where the weights actually landed, e.g. "cuda:0".
+    placement: str | None = None
+    #: Why they landed there — the interesting half when it was our choice.
+    placement_reason: str | None = None
 
 
 class GenerationError(RuntimeError):
@@ -97,6 +101,94 @@ def _free_port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
+
+
+# ------------------------------------------------------------------ placement
+
+
+@dataclass(slots=True)
+class Device:
+    index: int
+    name: str
+    total_bytes: int
+    free_bytes: int
+
+
+def cuda_devices() -> list[Device]:
+    """The GPUs, with what is actually free on them right now."""
+    try:
+        import torch
+    except ImportError:
+        return []
+    if not torch.cuda.is_available():
+        return []
+
+    devices = []
+    for index in range(torch.cuda.device_count()):
+        free, total = torch.cuda.mem_get_info(index)
+        devices.append(
+            Device(
+                index=index,
+                name=torch.cuda.get_device_properties(index).name,
+                total_bytes=int(total),
+                free_bytes=int(free),
+            )
+        )
+    return devices
+
+
+_BYTES_PER_PARAM = {"float32": 4, "float16": 2, "bfloat16": 2}
+
+#: KV cache, activations, and the allocator's slack. Crude, but it only has to be
+#: good enough to answer "does this obviously fit on one card".
+_OVERHEAD_BYTES = 2_000_000_000
+_OVERHEAD_FACTOR = 1.05
+
+
+def estimated_vram(model: Model, dtype: str = "auto") -> int:
+    """Roughly what this model will need resident."""
+    weights = model.size_bytes
+    # Only meaningful for a checkpoint: a GGUF's file size *is* its resident size,
+    # and multiplying a quantized model's parameter count by 2 would be nonsense.
+    if model.format == "hf" and dtype != "auto" and model.parameters:
+        weights = model.parameters * _BYTES_PER_PARAM.get(dtype, 2)
+    return int(weights * _OVERHEAD_FACTOR) + _OVERHEAD_BYTES
+
+
+def plan_devices(
+    model: Model, dtype: str = "auto", requested: list[int] | None = None
+) -> tuple[list[int], str]:
+    """Decide which GPUs to put a model on.
+
+    Both backends spread a model across every GPU they can see by default, and for
+    a model that fits on one card that is strictly a loss: every forward pass then
+    pays for cross-device transfers over PCIe. So when it fits on one, use one.
+
+    An explicit request always wins -- the point of the tool is to let you set up
+    the case you want to measure, including a deliberately bad one.
+    """
+    if requested is not None:
+        return requested, "as requested"
+
+    devices = cuda_devices()
+    if not devices:
+        return [], "no CUDA devices — running on CPU"
+
+    needed = estimated_vram(model, dtype)
+    for device in sorted(devices, key=lambda d: -d.free_bytes):
+        if device.free_bytes >= needed:
+            return [device.index], f"fits on cuda:{device.index} — no cross-GPU transfers"
+
+    return (
+        [d.index for d in devices],
+        f"needs ~{needed / 1e9:.1f} GB, more than any single GPU has free — spreading",
+    )
+
+
+def describe_placement(devices: list[int]) -> str:
+    if not devices:
+        return "cpu"
+    return ", ".join(f"cuda:{index}" for index in devices)
 
 
 def _die_with_parent():
@@ -140,8 +232,18 @@ class LlamaServerRuntime(Runtime):
     prompt for the model's real image tokens.
     """
 
-    def __init__(self, model: Model, *, n_gpu_layers: int = 999, ctx_size: int = 8192) -> None:
+    def __init__(
+        self,
+        model: Model,
+        *,
+        n_gpu_layers: int = 999,
+        ctx_size: int = 8192,
+        devices: list[int] | None = None,
+    ) -> None:
         super().__init__(model)
+        self.devices = devices if devices is not None else []
+        self.placement = describe_placement(self.devices)
+        self.warning: str | None = None
         self.port = _free_port()
         self.base = f"http://127.0.0.1:{self.port}"
         self._client = httpx.Client(timeout=httpx.Timeout(None, connect=10))
@@ -183,7 +285,13 @@ class LlamaServerRuntime(Runtime):
         # also see it sitting there in the raw context.
         environment = {**os.environ, "LLAMA_MEDIA_MARKER": MEDIA_MARKER}
 
-        log.info("starting llama-server on :%d for %s", self.port, model.name)
+        # llama.cpp layer-splits across every GPU it can see, so the way to keep a
+        # model on one card is to only show it one card. CUDA_VISIBLE_DEVICES is
+        # the whole mechanism -- no -ts/-mg juggling, and the indices llama.cpp
+        # reports stay 0..n-1 of what we selected.
+        environment["CUDA_VISIBLE_DEVICES"] = ",".join(str(d) for d in self.devices)
+
+        log.info("starting llama-server on :%d for %s (%s)", self.port, model.name, self.placement)
         self._process = subprocess.Popen(
             command,
             stdout=subprocess.PIPE,
@@ -311,7 +419,9 @@ class LlamaServerRuntime(Runtime):
 class TransformersRuntime(Runtime):
     """A model in-process, streamed with TextIteratorStreamer."""
 
-    def __init__(self, model: Model, *, device_map: str = "auto", dtype: str = "auto") -> None:
+    def __init__(
+        self, model: Model, *, devices: list[int] | None = None, dtype: str = "auto"
+    ) -> None:
         super().__init__(model)
         import torch
         from transformers import AutoConfig, AutoProcessor, AutoTokenizer
@@ -324,6 +434,23 @@ class TransformersRuntime(Runtime):
             resolved = getattr(torch, dtype, None)
             if resolved is None:
                 raise GenerationError(f"unknown dtype {dtype!r}")
+
+        # `device_map="auto"` spreads a model over every visible GPU whether or not
+        # it needs to, and then every forward pass pays PCIe for the privilege.
+        # Pinning to a single card is `{"": index}` — not "auto" with a hint.
+        devices = devices if devices is not None else []
+        self.devices = devices
+        self.placement = describe_placement(devices)
+
+        max_memory: dict[int | str, int] | None = None
+        if not devices:
+            device_map: object = {"": "cpu"}
+        elif len(devices) == 1:
+            device_map = {"": devices[0]}
+        else:
+            device_map = "auto"
+            free = {d.index: d.free_bytes for d in cuda_devices()}
+            max_memory = {index: free.get(index, 0) for index in devices}
 
         config = AutoConfig.from_pretrained(path)
         self.is_multimodal = bool(model.modalities) or hasattr(config, "vision_config")
@@ -343,8 +470,16 @@ class TransformersRuntime(Runtime):
             self.tokenizer = AutoTokenizer.from_pretrained(path)
             loader = AutoModelForCausalLM
 
-        log.info("loading %s with %s (dtype=%s)", model.name, loader.__name__, dtype)
-        self.net = loader.from_pretrained(path, dtype=resolved, device_map=device_map)
+        log.info(
+            "loading %s with %s (dtype=%s, %s)",
+            model.name,
+            loader.__name__,
+            dtype,
+            self.placement,
+        )
+        self.net = loader.from_pretrained(
+            path, dtype=resolved, device_map=device_map, max_memory=max_memory
+        )
         self.net.eval()
         self.dtype = next(self.net.parameters()).dtype
 
@@ -352,16 +487,21 @@ class TransformersRuntime(Runtime):
         # weights do not fit in VRAM, and the result is a model that works but
         # runs ~20x slower. That is worth saying out loud rather than leaving the
         # user to wonder why a 9B model crawls.
-        placement = getattr(self.net, "hf_device_map", None) or {}
-        offloaded = sum(1 for device in placement.values() if str(device) in ("cpu", "disk"))
+        assignment = getattr(self.net, "hf_device_map", None) or {}
+        offloaded = sum(1 for device in assignment.values() if str(device) in ("cpu", "disk"))
         self.warning: str | None = None
-        if offloaded:
+        if offloaded and devices:
             self.warning = (
-                f"{offloaded} of {len(placement)} module groups did not fit in VRAM and were "
-                f"offloaded to CPU — generation will be slow. Free some VRAM, or load a "
-                f"quantized GGUF instead."
+                f"{offloaded} of {len(assignment)} module groups did not fit in VRAM and were "
+                f"offloaded to CPU — generation will be slow. Free some VRAM, pick more GPUs, "
+                f"or load a quantized GGUF instead."
             )
             log.warning("%s: %s", model.name, self.warning)
+
+        # Report where the weights actually landed, not where we asked for them.
+        used = {str(d) for d in assignment.values()} if assignment else set()
+        if used:
+            self.placement = ", ".join(sorted(f"cuda:{d}" if d.isdigit() else d for d in used))
 
     def generate(self, prompt: str, media: list[bytes], sampling: Sampling) -> Iterator[Event]:
         import io
@@ -576,6 +716,8 @@ class RuntimeManager:
                 backend=status.backend,
                 detail=status.detail,
                 generating=self._generating.locked(),
+                placement=status.placement,
+                placement_reason=status.placement_reason,
             )
 
     def load(
@@ -584,7 +726,7 @@ class RuntimeManager:
         *,
         n_gpu_layers: int = 999,
         ctx_size: int = 8192,
-        device_map: str = "auto",
+        devices: list[int] | None = None,
         dtype: str = "auto",
     ) -> RuntimeStatus:
         """Load a model, replacing whatever was resident. Blocking."""
@@ -599,11 +741,16 @@ class RuntimeManager:
                 backend=model.backend,
             )
 
+        chosen, reason = plan_devices(model, dtype, devices)
+        log.info("%s -> %s (%s)", model.name, describe_placement(chosen), reason)
+
         try:
             runtime: Runtime = (
-                LlamaServerRuntime(model, n_gpu_layers=n_gpu_layers, ctx_size=ctx_size)
+                LlamaServerRuntime(
+                    model, n_gpu_layers=n_gpu_layers, ctx_size=ctx_size, devices=chosen
+                )
                 if model.format == "gguf"
-                else TransformersRuntime(model, device_map=device_map, dtype=dtype)
+                else TransformersRuntime(model, devices=chosen, dtype=dtype)
             )
         except Exception as exc:  # noqa: BLE001 — surfaced to the client
             log.exception("failed to load %s", model.name)
@@ -627,6 +774,8 @@ class RuntimeManager:
                 backend=model.backend,
                 # A model that loaded but spilled to CPU is "ready" and 20x slow.
                 detail=getattr(runtime, "warning", None),
+                placement=getattr(runtime, "placement", None),
+                placement_reason=reason,
             )
         return self.status()
 

@@ -350,3 +350,48 @@ label { color: var(--text-dim); font-size: 13px; }
   color: var(--text);
   font-size: 10px;
 }
+
+/* ------------------------------------------------------------ load options */
+
+.runtime-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-panel);
+  flex-shrink: 0;
+}
+
+.load-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-input);
+}
+.load-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.load-label {
+  font-size: 11px;
+  color: var(--text-faint);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  min-width: 58px;
+}
+
+.chip {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  padding: 3px 8px;
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.25;
+  border-radius: 5px;
+}
+.chip.on { background: var(--accent-dim); border-color: var(--accent); }
+.chip-sub { font-size: 9px; color: var(--text-faint); }
+.chip.on .chip-sub { color: var(--text-dim); }

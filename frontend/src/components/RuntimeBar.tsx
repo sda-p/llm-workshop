@@ -1,19 +1,17 @@
-import type { ModelDetail, RuntimeStatus } from "../lib/api";
+import { useState } from "react";
+import type { Device, LoadOptions as Options, ModelDetail, RuntimeStatus } from "../lib/api";
+import { LoadOptions } from "./LoadOptions";
 
 interface Props {
   model: ModelDetail | null;
   runtime: RuntimeStatus;
+  devices: Device[];
   busy: boolean;
+  options: Options;
+  onOptions: (options: Options) => void;
   onLoad: () => void;
   onUnload: () => void;
-  dtype: string;
-  onDtype: (dtype: string) => void;
 }
-
-/** A checkpoint's declared dtype is not always one it survives: Gemma ships
- *  float16 and overflows to NaN in it. Worth being able to override before you
- *  spend a minute loading 24 GB. */
-const DTYPES = ["auto", "bfloat16", "float16", "float32"];
 
 const LABEL: Record<RuntimeStatus["state"], string> = {
   idle: "not loaded",
@@ -26,12 +24,14 @@ const LABEL: Record<RuntimeStatus["state"], string> = {
 export function RuntimeBar({
   model,
   runtime,
+  devices,
   busy,
+  options,
+  onOptions,
   onLoad,
   onUnload,
-  dtype,
-  onDtype,
 }: Props) {
+  const [open, setOpen] = useState(false);
   if (!model) return null;
 
   const isThisModel = runtime.model_id === model.id;
@@ -48,64 +48,63 @@ export function RuntimeBar({
           : "var(--text-faint)";
 
   return (
-    <div
-      style={{
-        display: "flex",
-        alignItems: "center",
-        gap: 8,
-        padding: "7px 12px",
-        borderBottom: "1px solid var(--border)",
-        background: "var(--bg-panel)",
-        flexWrap: "wrap",
-      }}
-    >
-      <span
-        style={{
-          width: 8,
-          height: 8,
-          borderRadius: "50%",
-          background: dot,
-          flexShrink: 0,
-          animation: state === "loading" ? "pulse 1.2s ease-in-out infinite" : undefined,
-        }}
-      />
-      <span style={{ fontSize: 12 }} className={state === "ready" ? undefined : "dim"}>
-        {LABEL[state]}
-      </span>
-
-      {other && (
-        <span className="faint" style={{ fontSize: 11 }}>
-          ({other} is loaded — loading this one will evict it)
+    <div className="runtime-bar">
+      <div className="row" style={{ width: "100%" }}>
+        <span
+          style={{
+            width: 8,
+            height: 8,
+            borderRadius: "50%",
+            background: dot,
+            flexShrink: 0,
+            animation: state === "loading" ? "pulse 1.2s ease-in-out infinite" : undefined,
+          }}
+        />
+        <span style={{ fontSize: 12 }} className={state === "ready" ? undefined : "dim"}>
+          {LABEL[state]}
         </span>
-      )}
 
-      <div className="spacer" />
+        {/* Where the weights landed, and why. The interesting half is "why": a model
+            put on one card is a model not paying PCIe on every forward pass. */}
+        {state === "ready" && runtime.placement && (
+          <span className="mono faint" style={{ fontSize: 11 }} title={runtime.placement_reason ?? ""}>
+            {runtime.placement}
+          </span>
+        )}
 
-      {/* Only transformers takes a dtype; llama.cpp's is baked into the GGUF. */}
-      {model.backend === "transformers" && state !== "ready" && (
-        <select
-          value={dtype}
-          onChange={(e) => onDtype(e.target.value)}
+        {other && (
+          <span className="faint" style={{ fontSize: 11 }}>
+            ({other} is loaded — loading this one will evict it)
+          </span>
+        )}
+
+        <div className="spacer" />
+
+        {state !== "ready" && (
+          <button className="ghost tiny" onClick={() => setOpen(!open)}>
+            {open ? "▾" : "▸"} options
+          </button>
+        )}
+
+        {state === "ready" ? (
+          <button className="ghost tiny" onClick={onUnload} disabled={busy || runtime.generating}>
+            Unload
+          </button>
+        ) : (
+          <button className="primary tiny" onClick={onLoad} disabled={busy || state === "loading"}>
+            {state === "loading" ? "Loading…" : "Load model"}
+          </button>
+        )}
+      </div>
+
+      {open && state !== "ready" && (
+        <LoadOptions
+          model={model}
+          devices={devices}
+          options={options}
+          onChange={onOptions}
           disabled={busy || state === "loading"}
-          title="The checkpoint's declared dtype is not always one it survives"
-          style={{ width: "auto", padding: "2px 6px", fontSize: 12 }}
-        >
-          {DTYPES.map((option) => (
-            <option key={option} value={option}>
-              {option}
-            </option>
-          ))}
-        </select>
-      )}
-
-      {state === "ready" ? (
-        <button className="ghost tiny" onClick={onUnload} disabled={busy || runtime.generating}>
-          Unload
-        </button>
-      ) : (
-        <button className="primary tiny" onClick={onLoad} disabled={busy || state === "loading"}>
-          {state === "loading" ? "Loading…" : "Load model"}
-        </button>
+        />
       )}
 
       {/* An error is fatal; a detail on a *ready* model is a warning worth reading

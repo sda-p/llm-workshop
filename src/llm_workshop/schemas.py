@@ -244,18 +244,31 @@ class Sampling(BaseModel):
     seed: int | None = None
 
 
+class Device(BaseModel):
+    index: int
+    name: str
+    total_bytes: int
+    free_bytes: int
+
+
+class DeviceList(BaseModel):
+    devices: list[Device] = Field(default_factory=list)
+
+
 class LoadRequest(BaseModel):
+    #: Which GPUs to use. `null` means decide for me: a model that fits on one card
+    #: goes on one card, because splitting it just adds a PCIe hop to every forward
+    #: pass. `[]` means CPU. An explicit list is always honoured — including a
+    #: deliberately bad one, which is a case worth being able to measure.
+    devices: list[int] | None = None
+    #: "auto" takes the checkpoint at its word. That word is not always right —
+    #: Gemma ships `"dtype": "float16"` but is trained in bfloat16 and overflows to
+    #: NaN in float16 (in the vision tower first, so text-only generation looks
+    #: fine). transformers only; a GGUF's dtype is baked in.
+    dtype: Literal["auto", "bfloat16", "float16", "float32"] = "auto"
     #: llama.cpp: layers to put on the GPU. The default offloads everything it can.
     n_gpu_layers: int = 999
     ctx_size: int = Field(8192, ge=256)
-    #: transformers: "auto" spreads across GPUs and will spill to CPU rather than
-    #: fail, which is 20x slower. "cuda:0" pins to one card instead.
-    device_map: str = "auto"
-    #: transformers: "auto" takes the checkpoint at its word. That word is not
-    #: always right — Gemma ships `"dtype": "float16"` but is trained in bfloat16
-    #: and overflows to NaN in float16 (in the vision tower first, so text-only
-    #: generation looks fine). "bfloat16" is the fix when that happens.
-    dtype: Literal["auto", "bfloat16", "float16", "float32"] = "auto"
 
 
 class RuntimeStatusResponse(BaseModel):
@@ -266,6 +279,9 @@ class RuntimeStatusResponse(BaseModel):
     #: The error, when state is "error".
     detail: str | None = None
     generating: bool = False
+    #: Where the weights actually landed, e.g. "cuda:0" — not where we asked.
+    placement: str | None = None
+    placement_reason: str | None = None
 
 
 class ChatRequest(RenderRequest):
