@@ -1,9 +1,10 @@
-import type { Device, LoadOptions as Options, ModelDetail } from "../lib/api";
+import type { Adapter, Device, LoadOptions as Options, ModelDetail } from "../lib/api";
 import { formatBytes } from "../lib/api";
 
 interface Props {
   model: ModelDetail;
   devices: Device[];
+  adapters: Adapter[];
   options: Options;
   onChange: (options: Options) => void;
   disabled: boolean;
@@ -20,8 +21,25 @@ const DTYPES = ["auto", "bfloat16", "float16", "float32"];
  * card when one card will do; anything explicit is honoured exactly, including a
  * deliberately bad split you want to measure.
  */
-export function LoadOptions({ model, devices, options, onChange, disabled }: Props) {
+export function LoadOptions({ model, devices, adapters, options, onChange, disabled }: Props) {
   const selected = options.devices; // null = auto
+
+  // A LoRA rides on top of a transformers checkpoint; a GGUF run through llama.cpp
+  // cannot take a PEFT adapter, so the whole row is transformers-only. Adapters
+  // whose declared base is this model are the ones that actually fit; the rest are
+  // offered too (deliberately, for the odd case you want to measure) but flagged.
+  const showLora = model.backend === "transformers" && adapters.length > 0;
+  const fitting = adapters.filter((a) => a.base_model_id === model.id);
+  const others = adapters.filter((a) => a.base_model_id !== model.id);
+  const chosen = adapters.find((a) => a.id === options.lora) ?? null;
+  const chosenFits = chosen ? chosen.base_model_id === model.id : true;
+
+  function adapterLabel(a: Adapter): string {
+    const bits = [a.name];
+    if (a.r) bits.push(`r${a.r}`);
+    if (a.size_bytes) bits.push(formatBytes(a.size_bytes));
+    return bits.join(" · ");
+  }
 
   function toggle(index: number) {
     // First click out of auto starts from just that GPU, which is the case people
@@ -162,6 +180,52 @@ export function LoadOptions({ model, devices, options, onChange, disabled }: Pro
             style={{ width: 70, padding: "2px 6px", fontSize: 12 }}
             title="0 keeps every layer on the CPU"
           />
+        </div>
+      )}
+
+      {/* LoRA overlay. Applied on top of the base at load time; it changes weights,
+          not the prompt — the inspector keeps showing the base template unless the
+          runtime warns the two diverge. */}
+      {showLora && (
+        <div className="load-row">
+          <span className="load-label">lora</span>
+          <select
+            value={options.lora ?? ""}
+            disabled={disabled}
+            onChange={(e) => onChange({ ...options, lora: e.target.value || null })}
+            style={{ maxWidth: 260, padding: "2px 6px", fontSize: 12 }}
+            title="A PEFT/LoRA adapter to apply on top of the base weights"
+          >
+            <option value="">none (base weights)</option>
+            {fitting.length > 0 && (
+              <optgroup label="trained on this model">
+                {fitting.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {adapterLabel(a)}
+                  </option>
+                ))}
+              </optgroup>
+            )}
+            {others.length > 0 && (
+              <optgroup label="other adapters">
+                {others.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {adapterLabel(a)}
+                  </option>
+                ))}
+              </optgroup>
+            )}
+          </select>
+          {chosen && !chosenFits && (
+            <span className="faint" style={{ fontSize: 11 }}>
+              trained on {chosen.base_model ?? "another base"} — may not fit
+            </span>
+          )}
+          {chosen && chosenFits && chosen.changes_vocabulary && (
+            <span className="faint" style={{ fontSize: 11 }}>
+              saves its own embeddings — vocabulary view is the base's
+            </span>
+          )}
         </div>
       )}
     </div>

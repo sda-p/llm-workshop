@@ -1,11 +1,12 @@
 import { useState } from "react";
-import { formatBytes, type Device, type LoadOptions as Options, type ModelDetail, type RuntimeStatus } from "../lib/api";
+import { formatBytes, type Adapter, type Device, type LoadOptions as Options, type ModelDetail, type RuntimeStatus } from "../lib/api";
 import { LoadOptions } from "./LoadOptions";
 
 interface Props {
   model: ModelDetail | null;
   runtime: RuntimeStatus;
   devices: Device[];
+  adapters: Adapter[];
   busy: boolean;
   options: Options;
   onOptions: (options: Options) => void;
@@ -25,6 +26,7 @@ export function RuntimeBar({
   model,
   runtime,
   devices,
+  adapters,
   busy,
   options,
   onOptions,
@@ -72,6 +74,17 @@ export function RuntimeBar({
           </span>
         )}
 
+        {/* The adapter riding on top of the base, when one is applied. */}
+        {state === "ready" && runtime.lora && (
+          <span
+            className="mono"
+            style={{ fontSize: 11, color: "var(--accent)" }}
+            title="LoRA adapter applied on top of the base weights"
+          >
+            +lora:{runtime.lora}
+          </span>
+        )}
+
         {/* What is left after the weights — this is what the context has to live in,
             and the only honest way to tune a limit is to watch it move. */}
         {state === "ready" && Object.keys(runtime.free_after_load).length > 0 && (
@@ -111,6 +124,7 @@ export function RuntimeBar({
         <LoadOptions
           model={model}
           devices={devices}
+          adapters={adapters}
           options={options}
           onChange={onOptions}
           disabled={busy || state === "loading"}

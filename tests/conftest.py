@@ -149,6 +149,43 @@ def models_dir(tmp_path: Path) -> Path:
     return tmp_path / "models"
 
 
+@pytest.fixture
+def loras_dir(tmp_path: Path) -> Path:
+    return tmp_path / "loras"
+
+
+def write_adapter(
+    directory: Path,
+    *,
+    base_model: str | None = "/models/base",
+    peft_type: str = "LORA",
+    r: int = 16,
+    alpha: int = 32,
+    target_modules=("q_proj", "v_proj"),
+    task_type: str = "CAUSAL_LM",
+    modules_to_save: list[str] | None = None,
+    chat_template: str | None = None,
+    weight_bytes: int = 64,
+) -> Path:
+    """A directory shaped like a PEFT adapter: adapter_config.json plus weights."""
+    directory.mkdir(parents=True, exist_ok=True)
+    config: dict = {
+        "peft_type": peft_type,
+        "base_model_name_or_path": base_model,
+        "r": r,
+        "lora_alpha": alpha,
+        "target_modules": list(target_modules),
+        "task_type": task_type,
+    }
+    if modules_to_save is not None:
+        config["modules_to_save"] = modules_to_save
+    (directory / "adapter_config.json").write_text(json.dumps(config))
+    (directory / "adapter_model.safetensors").write_bytes(b"\0" * weight_bytes)
+    if chat_template is not None:
+        (directory / "chat_template.jinja").write_text(chat_template)
+    return directory
+
+
 def mp4_bytes(frames: int = 10, fps: int = 10, size: int = 32) -> bytes:
     """A real, tiny mp4 — so the decoder is exercised rather than mocked."""
     import io

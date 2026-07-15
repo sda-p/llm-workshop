@@ -6,6 +6,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .adapters import Adapter
 from .discovery import Model
 
 
@@ -93,6 +94,57 @@ class ModelList(BaseModel):
     models: list[ModelSummary]
     roots: list[str]
     scanned_at: float | None = None
+
+
+class AdapterSummary(BaseModel):
+    """A LoRA adapter, as the load picker needs it.
+
+    ``base_model_id`` is the id a scan would give the base checkpoint, so the UI
+    can highlight the one model this adapter was actually trained on. It is null
+    when the base is a bare hub id we cannot resolve to a local path."""
+
+    id: str
+    name: str
+    path: str
+    base_model: str | None = None
+    base_model_id: str | None = None
+    peft_type: str | None = None
+    r: int | None = None
+    alpha: int | None = None
+    target_modules: list[str] = Field(default_factory=list)
+    task_type: str | None = None
+    size_bytes: int = 0
+    #: The adapter ships a chat template of its own (which may or may not match
+    #: the base's — the runtime says so at load time if it diverges).
+    has_own_template: bool = False
+    #: The adapter saved its own embeddings/head, so the base's vocabulary view
+    #: may not be the whole story.
+    changes_vocabulary: bool = False
+    error: str | None = None
+
+    @classmethod
+    def of(cls, adapter: Adapter) -> AdapterSummary:
+        return cls(
+            id=adapter.id,
+            name=adapter.name,
+            path=str(adapter.path),
+            base_model=adapter.base_model,
+            base_model_id=adapter.base_model_id,
+            peft_type=adapter.peft_type,
+            r=adapter.r,
+            alpha=adapter.alpha,
+            target_modules=adapter.target_modules,
+            task_type=adapter.task_type,
+            size_bytes=adapter.size_bytes,
+            has_own_template=adapter.has_own_template,
+            changes_vocabulary=adapter.changes_vocabulary,
+            error=adapter.error,
+        )
+
+
+class AdapterList(BaseModel):
+    adapters: list[AdapterSummary]
+    roots: list[str]
 
 
 class Health(BaseModel):
@@ -277,6 +329,11 @@ class LoadRequest(BaseModel):
     #: llama.cpp: layers to put on the GPU. The default offloads everything it can.
     n_gpu_layers: int = 999
     ctx_size: int = Field(8192, ge=256)
+    #: A discovered LoRA adapter (by id) to apply on top of the base at load time.
+    #: transformers only — a GGUF run through llama.cpp cannot take a PEFT adapter.
+    #: The adapter changes weights, not the prompt: the inspector keeps showing the
+    #: base template unless the runtime warns that the two diverge.
+    lora: str | None = None
 
 
 class RuntimeStatusResponse(BaseModel):
@@ -293,6 +350,8 @@ class RuntimeStatusResponse(BaseModel):
     #: Free VRAM per GPU once the weights are in. This is the number that decides
     #: how much context you get, so it is the one to watch when tuning a cap.
     free_after_load: dict[int, int] = Field(default_factory=dict)
+    #: The LoRA adapter applied on top of the base, by name, if any.
+    lora: str | None = None
 
 
 class ChatRequest(RenderRequest):

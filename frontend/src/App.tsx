@@ -4,6 +4,7 @@ import {
   DEFAULT_LOAD,
   DEFAULT_SAMPLING,
   api,
+  type Adapter,
   type Device,
   type LoadOptions,
   type Message,
@@ -57,9 +58,11 @@ export default function App() {
     placement: null,
     placement_reason: null,
     free_after_load: {},
+    lora: null,
   });
   const [loadBusy, setLoadBusy] = useState(false);
   const [devices, setDevices] = useState<Device[]>([]);
+  const [adapters, setAdapters] = useState<Adapter[]>([]);
   const [loadOptions, setLoadOptions] = useState<LoadOptions>(DEFAULT_LOAD);
   const [sampling, setSampling] = useState<Sampling>(DEFAULT_SAMPLING);
   const [generating, setGenerating] = useState(false);
@@ -81,6 +84,8 @@ export default function App() {
       setRoots(body.roots);
       setLoadError(null);
       setSelectedId((current) => current ?? body.models[0]?.id ?? null);
+      // Adapters are rescanned server-side on a refresh; keep the picker in step.
+      void api.adapters().then((a) => setAdapters(a.adapters)).catch(() => {});
     } catch (error) {
       setLoadError((error as Error).message);
     } finally {
@@ -102,6 +107,9 @@ export default function App() {
     setNeutralize([]);
     setRender(null);
     setRenderError(null);
+    // A LoRA is trained against one base; a selection made for the last model does
+    // not carry to this one.
+    setLoadOptions((options) => ({ ...options, lora: null }));
 
     api
       .getModel(selectedId)
@@ -179,7 +187,7 @@ export default function App() {
       setRuntime(status);
       notify(
         status.state === "ready"
-          ? `${model.name} ready on ${status.placement}`
+          ? `${model.name}${status.lora ? ` +${status.lora}` : ""} ready on ${status.placement}`
           : (status.detail ?? "Load failed"),
       );
       // Free VRAM has moved; the picker should say so.
@@ -298,6 +306,7 @@ export default function App() {
           runtime={runtime}
           busy={loadBusy}
           devices={devices}
+          adapters={adapters}
           options={loadOptions}
           onOptions={setLoadOptions}
           onLoad={() => void loadModel()}

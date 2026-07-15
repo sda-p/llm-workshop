@@ -26,6 +26,9 @@ LLAMA_BIN = LLAMA_PREFIX / "bin"
 #: Default location for local models (GGUF files or HF checkpoints).
 MODELS_DIR = REPO_ROOT / "models"
 
+#: Default location for LoRA/PEFT adapters trained against those models.
+LORAS_DIR = REPO_ROOT / "loras"
+
 
 def model_roots() -> list[Path]:
     """Directories to scan for models.
@@ -39,6 +42,18 @@ def model_roots() -> list[Path]:
     raw = os.environ.get("LLM_WORKSHOP_MODELS_DIR")
     if not raw:
         return [MODELS_DIR]
+    return [Path(p).expanduser() for p in raw.split(os.pathsep) if p.strip()]
+
+
+def adapter_roots() -> list[Path]:
+    """Directories to scan for LoRA adapters.
+
+    ``LLM_WORKSHOP_LORAS_DIR`` overrides the default the same PATH-style way as
+    the model roots, so a shared adapter collection can be pointed at in place.
+    """
+    raw = os.environ.get("LLM_WORKSHOP_LORAS_DIR")
+    if not raw:
+        return [LORAS_DIR]
     return [Path(p).expanduser() for p in raw.split(os.pathsep) if p.strip()]
 
 

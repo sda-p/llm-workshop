@@ -203,6 +203,31 @@ that would have freed the VRAM.
 - Unloading actually returns the VRAM, and a llama-server child is killed if the
   backend dies (`PR_SET_PDEATHSIG`), so a crash can't strand your GPU.
 
+### LoRA adapters
+
+Drop a PEFT/LoRA adapter in `loras/` (or point `LLM_WORKSHOP_LORAS_DIR` at a
+collection you already have), and the **lora** row in the load options offers it
+on top of a transformers checkpoint. Adapters whose declared base is the model
+you're loading are grouped under *trained on this model*; the rest are offered too,
+for the odd case you want to measure, but flagged.
+
+A LoRA is applied at load time with `PeftModel.from_pretrained`, wrapping the base
+so its low-rank deltas join every forward pass. Two things are worth knowing:
+
+- **It changes weights, not the prompt.** The template and token IDs the inspector
+  shows come from the *base* checkpoint, which is correct as long as the fine-tune
+  didn't change them — the common case, and the one to reach for the tool to
+  confirm. If the adapter ships a chat template that *differs* from the base's, or
+  saved its own embeddings, the runtime says so in the load banner rather than
+  quietly showing a prompt the adapter was never trained on.
+- **It's transformers-only.** llama.cpp takes a GGUF-converted adapter over a GGUF
+  model, which is a different artifact; a PEFT adapter over a checkpoint is what
+  this handles, so the row doesn't appear for a GGUF model.
+
+The placement, dtype and per-GPU limits above all still apply: the adapter rides
+whatever split the base landed on. (A 12B base in bf16 spreads across both cards
+here; the ~0.5 GB adapter is noise next to the 24 GB of weights.)
+
 ### Working on the UI
 
 ```bash
@@ -263,6 +288,10 @@ handles the things a plain glob gets wrong:
 Parameter counts, quantisation and context length are read straight off disk —
 from GGUF headers and safetensors headers — so nothing is loaded into memory to
 list a model.
+
+LoRA adapters are scanned the same way, from `loras/` or `LLM_WORKSHOP_LORAS_DIR`
+(also a PATH-style list). A directory with an `adapter_config.json` is an adapter,
+never a model to load on its own — see [LoRA adapters](#lora-adapters) above.
 
 ## Chat templates
 
@@ -334,7 +363,8 @@ with two BOS tokens.
 | `POST /api/models/{id}/render` | conversation → raw prompt, tag spans, optional tokens |
 | `POST /api/models/{id}/tokenize` | arbitrary text → token ids, pieces, offsets |
 | `GET /api/devices` | the GPUs, and what is free on them right now |
-| `POST /api/models/{id}/load` | make a model resident (devices, dtype, ctx; evicts the previous one) |
+| `GET /api/adapters` | discovered LoRA adapters, and which model each was trained on |
+| `POST /api/models/{id}/load` | make a model resident (devices, dtype, ctx, lora; evicts the previous one) |
 | `POST /api/models/{id}/chat` | generate, streaming tokens over SSE |
 | `GET /api/runtime` | what's loaded, and whether it's generating |
 | `POST /api/runtime/unload` · `/runtime/stop` | free the VRAM · cut a generation short |

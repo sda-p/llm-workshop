@@ -21,6 +21,8 @@ from .generation import GenerationError, Sampling, cuda_devices, manager
 from .media import MediaError
 from .registry import registry
 from .schemas import (
+    AdapterList,
+    AdapterSummary,
     ChatRequest,
     Device,
     DeviceList,
@@ -92,6 +94,20 @@ def _lookup(model_id: str):
     if model is None:
         raise HTTPException(status_code=404, detail=f"no such model: {model_id}")
     return model
+
+
+@api.get("/adapters", response_model=AdapterList)
+def list_adapters() -> AdapterList:
+    """The LoRA adapters found under the adapter roots.
+
+    An adapter is not loadable on its own; it is something to apply on top of a
+    base checkpoint at load time. ``base_model_id`` on each one is how the UI
+    knows which model it belongs to.
+    """
+    return AdapterList(
+        adapters=[AdapterSummary.of(a) for a in registry.all_adapters()],
+        roots=[str(r) for r in registry.adapter_roots],
+    )
 
 
 @api.get("/models/{model_id}", response_model=ModelDetail)
@@ -234,6 +250,7 @@ def _status() -> RuntimeStatusResponse:
         placement=status.placement,
         placement_reason=status.placement_reason,
         free_after_load=status.free_after_load,
+        lora=status.lora,
     )
 
 
@@ -266,6 +283,13 @@ def load_model(model_id: str, request: LoadRequest | None = None) -> RuntimeStat
     """
     model = _lookup(model_id)
     options = request or LoadRequest()
+
+    adapter = None
+    if options.lora:
+        adapter = registry.get_adapter(options.lora)
+        if adapter is None:
+            raise HTTPException(status_code=404, detail=f"no such adapter: {options.lora}")
+
     try:
         manager.load(
             model,
@@ -274,6 +298,7 @@ def load_model(model_id: str, request: LoadRequest | None = None) -> RuntimeStat
             devices=options.devices,
             dtype=options.dtype,
             memory_limits=options.memory_limits,
+            lora=adapter,
         )
     except GenerationError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

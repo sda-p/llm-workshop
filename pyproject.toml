@@ -15,6 +15,12 @@ dependencies = [
   "torch>=2.6",
   "transformers>=4.57",
   "accelerate>=1.0",
+  # LoRA/PEFT adapters, applied on top of a transformers checkpoint at load time.
+  # Core, not an extra: the point of the tool is validating your own fine-tunes,
+  # and a LoRA you cannot apply is one you cannot test. The floor matches the
+  # version that writes today's adapter_config.json — older peft raises on the
+  # newer config fields (arrow_config, use_bdlora, alora_invocation_tokens, ...).
+  "peft>=0.19",
   "safetensors>=0.4",
   "tokenizers>=0.20",
   "huggingface-hub[hf-xet]>=0.34",

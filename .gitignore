@@ -226,6 +226,7 @@ vendor/llama.cpp/build/
 
 # local model checkpoints / GGUFs
 models/
+loras/
 
 # web UI: dependencies and build output
 node_modules/

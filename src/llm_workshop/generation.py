@@ -32,6 +32,7 @@ from enum import Enum
 import httpx
 
 from . import paths
+from .adapters import Adapter
 from .discovery import Model
 from .media import MEDIA_MARKER, Media, decode_audio, decode_video, load_image
 
@@ -77,6 +78,8 @@ class RuntimeStatus:
     #: Free VRAM per GPU once the weights are in. What is left here is what the
     #: context has to live in.
     free_after_load: dict[int, int] = field(default_factory=dict)
+    #: The LoRA adapter applied on top of the base, if any.
+    lora: str | None = None
 
 
 class GenerationError(RuntimeError):
@@ -490,6 +493,7 @@ class TransformersRuntime(Runtime):
         devices: list[int] | None = None,
         dtype: str = "auto",
         memory_limits: MemoryLimits | None = None,
+        lora: Adapter | None = None,
     ) -> None:
         super().__init__(model)
         import torch
@@ -570,9 +574,11 @@ class TransformersRuntime(Runtime):
         self.net = loader.from_pretrained(
             path, dtype=resolved, device_map=device_map, max_memory=max_memory
         )
-        self.net.eval()
-        self.dtype = next(self.net.parameters()).dtype
 
+        # Read placement off the *base* model, before any adapter wraps it: the
+        # device map lives on the base, and once a PeftModel is in front, its
+        # attribute forwarding can obscure where the weights actually sit.
+        #
         # accelerate will quietly spill layers to CPU rather than fail when the
         # weights do not fit in VRAM, and the result is a model that works but
         # runs ~20x slower. That is worth saying out loud rather than leaving the
@@ -593,6 +599,70 @@ class TransformersRuntime(Runtime):
         used = {str(d) for d in assignment.values()} if assignment else set()
         if used:
             self.placement = ", ".join(sorted(f"cuda:{d}" if d.isdigit() else d for d in used))
+
+        # Where inputs must be fed. Captured from the base before wrapping, so it
+        # does not depend on PeftModel forwarding `.device` through to the base.
+        self.input_device = self.net.device
+
+        # Apply the LoRA on top of the base, if one was chosen. This turns
+        # ``self.net`` into a PeftModel that delegates generation to the base but
+        # adds the adapter's low-rank deltas to every forward pass.
+        self.lora_name: str | None = None
+        if lora is not None:
+            self.net = self._apply_lora(model, lora)
+
+        self.net.eval()
+        self.dtype = next(self.net.parameters()).dtype
+
+    def _apply_lora(self, model: Model, lora: Adapter):
+        """Wrap the base model in the adapter, and flag where the adapter and the
+        base disagree about how they should be prompted.
+
+        A LoRA only changes *weights*. The template and vocabulary the inspector
+        shows still come from the base checkpoint, which is correct as long as the
+        fine-tune did not change them — so when it did, say so rather than quietly
+        show a prompt the adapter was not trained on.
+        """
+        from peft import PeftModel
+
+        log.info("applying LoRA %s (r=%s) onto %s", lora.name, lora.r, model.name)
+        try:
+            net = PeftModel.from_pretrained(self.net, str(lora.path))
+        except Exception as exc:  # noqa: BLE001 — reshaped into a GenerationError
+            raise GenerationError(
+                f"could not apply LoRA '{lora.name}': {exc}. It was trained against "
+                f"{lora.base_model or 'an unknown base'}; a LoRA only fits the model it was "
+                f"trained on."
+            ) from exc
+        self.lora_name = lora.name
+
+        notes: list[str] = []
+        if lora.base_model_id and lora.base_model_id != model.id:
+            notes.append(
+                f"this adapter names a different base ({lora.base_model}); it loaded onto "
+                f"{model.name} regardless, so the layer shapes lined up — but the weights it "
+                "expects may not be these."
+            )
+        if (
+            lora.template
+            and model.chat_template
+            and lora.template.strip() != model.chat_template.strip()
+        ):
+            notes.append(
+                f"the adapter ships its own chat template, which differs from {model.name}'s — "
+                "the inspector shows the base template, not the adapter's."
+            )
+        if lora.changes_vocabulary:
+            notes.append(
+                "the adapter saved its own embeddings/output head, so the tokenizer and "
+                "vocabulary shown here are the base's and may not match."
+            )
+        if notes:
+            note = "LoRA note: " + " ".join(notes)
+            self.warning = f"{self.warning} {note}" if self.warning else note
+            log.warning("%s + %s: %s", model.name, lora.name, note)
+
+        return net
 
     def generate(self, prompt: str, media: list[Media], sampling: Sampling) -> Iterator[Event]:
         from threading import Thread
@@ -649,9 +719,9 @@ class TransformersRuntime(Runtime):
         # attention_mask, token_type_ids) must keep their dtype.
         inputs = {
             key: (
-                value.to(self.net.device, dtype=self.dtype)
+                value.to(self.input_device, dtype=self.dtype)
                 if value.is_floating_point()
-                else value.to(self.net.device)
+                else value.to(self.input_device)
             )
             for key, value in inputs.items()
         }
@@ -836,6 +906,7 @@ class RuntimeManager:
                 placement=status.placement,
                 placement_reason=status.placement_reason,
                 free_after_load=status.free_after_load,
+                lora=status.lora,
             )
 
     def load(
@@ -847,8 +918,17 @@ class RuntimeManager:
         devices: list[int] | None = None,
         dtype: str = "auto",
         memory_limits: MemoryLimits | None = None,
+        lora: Adapter | None = None,
     ) -> RuntimeStatus:
         """Load a model, replacing whatever was resident. Blocking."""
+        # Validate before evicting the resident model: a request we cannot honour
+        # should leave whatever is loaded exactly where it is.
+        if lora is not None and model.format != "hf":
+            raise GenerationError(
+                f"LoRA adapters apply to transformers checkpoints; {model.name} is a "
+                f"{model.format.upper()} run through llama.cpp."
+            )
+
         with self._lock:
             if self._slot.status.state == RuntimeState.LOADING:
                 raise GenerationError("a model is already loading")
@@ -874,7 +954,7 @@ class RuntimeManager:
                 )
                 if model.format == "gguf"
                 else TransformersRuntime(
-                    model, devices=chosen, dtype=dtype, memory_limits=memory_limits
+                    model, devices=chosen, dtype=dtype, memory_limits=memory_limits, lora=lora
                 )
             )
         except Exception as exc:  # noqa: BLE001 — surfaced to the client
@@ -905,6 +985,7 @@ class RuntimeManager:
                 # that decides how much context you get, and the only honest way to
                 # tune a cap is to watch it move.
                 free_after_load={d.index: d.free_bytes for d in cuda_devices()},
+                lora=getattr(runtime, "lora_name", None),
             )
         return self.status()
 
